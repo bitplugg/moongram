@@ -1,0 +1,17 @@
+<resources>
+    <string name="app_name">Moongram</string>
+    <string name="login_title">Вход в Moongram</string>
+    <string name="btn_send_code">Отправить код</string>
+    <string name="btn_check_code">Проверить</string>
+    <string name="btn_check_password">Войти</string>
+    <string name="chat_hint_message">Сообщение…</string>
+    <string name="chat_send">Отправить</string>
+    <string name="chat_back">Назад</string>
+    <string name="api_title">Настройка API</string>
+    <string name="api_hint">Введите api_id и api_hash с https://my.telegram.org (My Telegram → API development tools)</string>
+    <string name="api_id_hint">api_id (только цифры)</string>
+    <string name="api_hash_hint">api_hash</string>
+    <string name="api_save">Сохранить и продолжить</string>
+    <string name="api_error_empty">Заполните оба поля</string>
+    <string name="api_error_bad_id">api_id должен быть числом</string>
+</resources>

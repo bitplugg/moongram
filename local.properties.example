@@ -1,0 +1,35 @@
+# Пример файла local.properties для Moongram.
+#
+# Скопируйте этот файл в local.properties (рядом с settings.gradle) и заполните.
+# Файл local.properties в .gitignore — реальные креды не попадут в репозиторий.
+#
+# Путь к Android SDK обычно уже указан Android Studio:
+#   sdk.dir=/home/user/Android/Sdk
+#
+# ---------------------------------------------------------------------------
+# API-креды Telegram (нужны TDLib для авторизации)
+# ---------------------------------------------------------------------------
+# Получить: https://my.telegram.org → API development tools → Create new application.
+#   TELEGRAM_API_ID   — числовой api_id (например 12345678)
+#   TELEGRAM_API_HASH — 32-символьный hex-строковый api_hash
+#
+# Эти значения читает app/build.gradle и передаёт в BuildConfig.API_ID /
+# BuildConfig.API_HASH, откуда их берёт com.moongram.sanke.TdConfig
+# (метод isConfigured()). Без них авторизация через TDLib работать не будет.
+#
+# Пример:
+#   TELEGRAM_API_ID=12345678
+#   TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+#
+# Альтернативы (тот же ключи, тот же приоритет ниже):
+#   * gradle.properties в корне проекта:
+#       TELEGRAM_API_ID=12345678
+#       TELEGRAM_API_HASH=0123456789abcdef0123456789abcdef
+#   * параметры командной строки:
+#       ./gradlew assembleDebug -PTELEGRAM_API_ID=12345678 -PTELEGRAM_API_HASH=...
+#   * жёстко в TdConfig.kt (не рекомендуется — секрет окажется в git).
+#
+# Приоритет: local.properties → gradle-свойства → дефолт (apiId=0, apiHash="").
+# После изменения нужно пересобрать проект (Build → Clean Project, если Gradle
+# не подхватил изменения).
+# ---------------------------------------------------------------------------
