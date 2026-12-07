@@ -14,6 +14,9 @@
     <string name="api_save">Сохранить и продолжить</string>
     <string name="api_error_empty">Заполните оба поля</string>
     <string name="api_error_bad_id">api_id должен быть числом</string>
+    <string name="login_phone_hint">+7 999 123 45 67</string>
+    <string name="login_code_hint">Код из SMS</string>
+    <string name="login_password_hint">Двухфакторный пароль</string>
     <string name="chats_empty">Чатов пока нет. Откройте диалог, чтобы начать общение.</string>
     <string name="msg_send_failed">Не удалось отправить сообщение</string>
 </resources>
