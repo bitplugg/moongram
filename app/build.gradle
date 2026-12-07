@@ -34,11 +34,14 @@ def telegramApiHashLiteral = telegramApiHash.replace('\\', '\\\\').replace('"', 
 
 android {
     namespace 'com.moongram.sanke'
-    compileSdk 34
+    // AAR TDLib (com.github.capullo-tech:lib-tdlib-android) собран с compileSdk = 36 —
+    // checkDebugAarMetadata не даст скомпилировать приложение против android-34.
+    compileSdk 36
 
     defaultConfig {
         applicationId "com.moongram.sanke"
-        minSdk 21
+        // У того же AAR minSdk = 23 (manifest merger отклонит меньшее значение).
+        minSdk 23
         targetSdk 34
         versionCode 1
         versionName "0.1.0"
