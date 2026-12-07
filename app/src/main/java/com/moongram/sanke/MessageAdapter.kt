@@ -18,9 +18,42 @@ class MessageAdapter(
         notifyDataSetChanged()
     }
 
-    fun addMessage(message: Message) {
+    /**
+     * Вставляет или обновляет сообщение по [Message.id].
+     * Обновление нужно для подтверждения отправки: временный id
+     * (отрицательный) заменяется постоянным серверным.
+     */
+    fun upsert(message: Message) {
+        val index = messages.indexOfFirst { it.id == message.id }
+        if (index >= 0) {
+            messages = messages.toMutableList().also { it[index] = message }
+            notifyItemChanged(index)
+            return
+        }
         messages = messages + message
         notifyItemInserted(messages.lastIndex)
+    }
+
+    fun remove(messageId: Long) {
+        val index = messages.indexOfFirst { it.id == messageId }
+        if (index < 0) return
+        messages = messages.toMutableList().also { it.removeAt(index) }
+        notifyItemRemoved(index)
+    }
+
+    /**
+     * Удаляет оптимистичные копии (id < 0) исходящих сообщений с тем же текстом —
+     * их место займёт подтверждённая копия с постоянным id.
+     */
+    fun removeTempOutgoingWithSameText(confirmed: Message) {
+        val stale = messages.filter {
+            it.id < 0 && it.isOutgoing && it.text == confirmed.text
+        }
+        if (stale.isEmpty()) return
+        val list = messages.toMutableList()
+        stale.forEach { list.remove(it) }
+        messages = list
+        notifyDataSetChanged()
     }
 
     override fun getItemViewType(position: Int): Int =

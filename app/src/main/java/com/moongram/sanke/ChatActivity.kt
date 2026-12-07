@@ -2,6 +2,7 @@ package com.moongram.sanke
 
 import android.os.Bundle
 import android.view.inputmethod.EditorInfo
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.moongram.sanke.databinding.ActivityChatBinding
@@ -40,8 +41,32 @@ class ChatActivity : AppCompatActivity() {
         loadMessages()
     }
 
+    override fun onStart() {
+        super.onStart()
+        // Живые сообщения этого чата: входящие, свои после отправки,
+        // подтверждение доставки (UpdateMessageSendSucceeded).
+        TelegramForkApplication.instance.newMessageListener = { message ->
+            if (message.chatId == chatId) {
+                runOnUiThread {
+                    if (message.isOutgoing) {
+                        // Своё сообщение вернулось с постоянным id —
+                        // убираем оптимистичную копию с временным (отрицательным) id.
+                        messageAdapter.removeTempOutgoingWithSameText(message)
+                    }
+                    messageAdapter.upsert(message)
+                    scrollToBottom()
+                }
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        TelegramForkApplication.instance.newMessageListener = null
+    }
+
     private fun loadMessages() {
-        TelegramForkApplication.instance?.loadMessages(chatId) { messages ->
+        TelegramForkApplication.instance.loadMessages(chatId) { messages ->
             runOnUiThread {
                 messageAdapter.submitMessages(messages)
                 scrollToBottom()
@@ -54,19 +79,29 @@ class ChatActivity : AppCompatActivity() {
         if (text.isEmpty()) return
         binding.etMessage.text?.clear()
 
-        // TODO: заменить на сообщение, подтверждённое сервером (UpdateNewMessage)
-        val now = System.currentTimeMillis()
-        messageAdapter.addMessage(
+        // Оптимистичное сообщение с временным отрицательным id —
+        // после подтверждения сервера его заменит UpdateMessageSendSucceeded.
+        val tempId = -System.currentTimeMillis()
+        messageAdapter.upsert(
             Message(
-                id = now,
+                id = tempId,
+                chatId = chatId,
                 text = text,
                 isOutgoing = true,
-                timestamp = now,
+                timestamp = System.currentTimeMillis(),
             )
         )
         scrollToBottom()
 
-        TelegramForkApplication.instance?.sendMessage(chatId, text)
+        TelegramForkApplication.instance.sendMessage(chatId, text) { ok ->
+            if (!ok) {
+                runOnUiThread {
+                    messageAdapter.remove(tempId)
+                    binding.etMessage.setText(text)
+                    Toast.makeText(this, R.string.msg_send_failed, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     private fun scrollToBottom() {

@@ -2,6 +2,7 @@ package com.moongram.sanke
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.View
 import androidx.appcompat.app.AppCompatActivity
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.moongram.sanke.databinding.ActivityMainBinding
@@ -9,7 +10,7 @@ import com.moongram.sanke.databinding.ActivityMainBinding
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
-    private val chatListAdapter = ChatListAdapter(dummyChats)
+    private val chatListAdapter = ChatListAdapter(emptyList())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -17,6 +18,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
         binding.rvChats.layoutManager = LinearLayoutManager(this)
         binding.rvChats.adapter = chatListAdapter
+        showEmptyState(true)
 
         chatListAdapter.onChatClick = { chat ->
             val intent = Intent(this, ChatActivity::class.java)
@@ -28,23 +30,23 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
-        TelegramForkApplication.instance?.chatListListener = { chats ->
+        // Слушатель сам получает кэшированный список при подписке (см. chatListListener).
+        TelegramForkApplication.instance.chatListListener = { chats ->
             runOnUiThread {
-                if (chats.isNotEmpty()) {
-                    chatListAdapter.submitChats(chats)
-                }
+                chatListAdapter.submitChats(chats)
+                showEmptyState(chats.isEmpty())
             }
         }
     }
 
     override fun onStop() {
         super.onStop()
-        TelegramForkApplication.instance?.chatListListener = null
+        TelegramForkApplication.instance.chatListListener = null
     }
 
     override fun onResume() {
         super.onResume()
-        val app = TelegramForkApplication.instance ?: return
+        val app = TelegramForkApplication.instance
 
         // Сначала — креды API: без них TDLib не стартует.
         if (!TdConfig.isConfigured()) {
@@ -58,10 +60,9 @@ class MainActivity : AppCompatActivity() {
             finish()
         }
     }
-}
 
-private val dummyChats = listOf(
-    Chat(id = 1, title = "Сергей", lastMessage = "Привет! Как дела?"),
-    Chat(id = 2, title = "Марина", lastMessage = "Смотри новый мем 😂"),
-    Chat(id = 3, title = "Команда Moongram", lastMessage = "Запуск наступил"),
-)
+    private fun showEmptyState(empty: Boolean) {
+        binding.tvEmptyChats.visibility = if (empty) View.VISIBLE else View.GONE
+        binding.rvChats.visibility = if (empty) View.GONE else View.VISIBLE
+    }
+}

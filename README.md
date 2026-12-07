@@ -5,13 +5,17 @@
 <h1 align="center">Moongram</h1>
 
 <p align="center">
+  <a href="https://github.com/bitplugg/moongram/actions/workflows/android-build.yml"><img alt="Build" src="https://github.com/bitplugg/moongram/actions/workflows/android-build.yml/badge.svg" /></a>
+</p>
+
+<p align="center">
   Мессенджер на базе <a href="https://core.telegram.org/tdlib">TDLib</a> для Android.<br/>
   Полумесяц + самолётик — лунная версия Telegram.
 </p>
 
 <p align="center">
   <img alt="Kotlin" src="https://img.shields.io/badge/Kotlin-1.9-7F52FF?logo=kotlin&logoColor=white" />
-  <img alt="Min SDK" src="https://img.shields.io/badge/Min%20SDK-21-green" />
+  <img alt="Min SDK" src="https://img.shields.io/badge/Min%20SDK-23-green" />
   <img alt="Target SDK" src="https://img.shields.io/badge/Target%20SDK-34-blue" />
   <img alt="TDLib" src="https://img.shields.io/badge/TDLib-1.8.64-2AABEE?logo=telegram&logoColor=white" />
   <img alt="License" src="https://img.shields.io/badge/License-MIT-yellow" />
@@ -26,9 +30,12 @@
 - ✅ Инициализация TDLib (JNI, `libtdjni.so` для `arm64-v8a` / `armeabi-v7a`)
 - ✅ Настройка `api_id` / `api_hash` прямо в приложении
 - ✅ Авторизация: телефон → SMS-код → двухфакторный пароль
-- ✅ Список чатов, загружаемый из TDLib
-- ✅ Экран переписки: чтение истории и отправка сообщений
-- 🚧 Медиа, стикеры, голосовые — пока не поддерживаются
+- ✅ Список чатов, загружаемый из TDLib (живые обновления: новые сообщения,
+      переименования, сортировка по последнему сообщению)
+- ✅ Экран переписки: чтение истории, отправка с подтверждением доставки,
+      входящие сообщения в реальном времени
+- ✅ Заглушки текста для медиа (📷 фото, 🎬 видео, 🖼 стикеры и т.д.)
+- 🚧 Медиа-контент (просмотр/отправка файлов) — пока не поддерживаются
 - 🚧 Группы, каналы, боты — в планах
 
 ---
@@ -69,7 +76,9 @@
 Каждый push в `main`/`master` автоматически собирает debug APK —
 артефакт `moongram-debug-apk` можно скачать из вкладки **Actions**.
 
-> **Требования:** JDK 17, Android SDK (platform 34, build-tools 34.0.0).
+> **Требования:** JDK 17, Android SDK (platform 36, build-tools 34.0.0).
+> `compileSdk 36` обязателен: AAR TDLib собран против API 36,
+> `minSdk 23` — требование того же AAR.
 > Локальная сборка возможна и через Android Studio, и через CLI.
 
 ---
@@ -124,7 +133,8 @@ com.moongram.sanke
   (JitPack): классы `org.drinkless.tdlib.*` + нативный `libtdjni.so`
   из одной сборки — это обязательно, версии классов и `.so` должны совпадать.
 - **Асинхронные обновления** — `Client.ResultHandler` / `authStateListener` /
-  `chatListListener` доставляют состояние в UI через `runOnUiThread`.
+  `chatListListener` / `newMessageListener` доставляют состояние в UI
+  через `runOnUiThread`.
 - **ViewBinding** вместо `findViewById`.
 
 ---

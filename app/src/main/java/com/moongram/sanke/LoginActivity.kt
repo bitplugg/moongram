@@ -18,41 +18,48 @@ class LoginActivity : AppCompatActivity() {
         binding.btnSendCode.setOnClickListener {
             val phone = binding.etPhone.text.toString().trim()
             if (phone.isNotEmpty()) {
-                TelegramForkApplication.instance?.sendAuthenticationCodeRequest(phone)
+                TelegramForkApplication.instance.sendAuthenticationCodeRequest(phone)
             }
         }
 
         binding.btnCheckCode.setOnClickListener {
             val code = binding.etCode.text.toString().trim()
             if (code.isNotEmpty()) {
-                TelegramForkApplication.instance?.submitAuthenticationCode(code)
+                TelegramForkApplication.instance.submitAuthenticationCode(code)
             }
         }
 
         binding.btnCheckPassword.setOnClickListener {
             val password = binding.etPassword.text.toString()
             if (password.isNotEmpty()) {
-                TelegramForkApplication.instance?.submitAuthenticationPassword(password)
+                TelegramForkApplication.instance.submitAuthenticationPassword(password)
             }
         }
     }
 
     override fun onStart() {
         super.onStart()
-        TelegramForkApplication.instance?.authStateListener = { state ->
+        val app = TelegramForkApplication.instance
+        app.authStateListener = { state ->
             runOnUiThread { onAuthStateChanged(state) }
         }
-        TelegramForkApplication.instance?.currentAuthorizationState?.let {
+        app.authErrorListener = { message ->
+            runOnUiThread { showError(message) }
+        }
+        app.currentAuthorizationState?.let {
             onAuthStateChanged(it)
         }
     }
 
     override fun onStop() {
         super.onStop()
-        TelegramForkApplication.instance?.authStateListener = null
+        val app = TelegramForkApplication.instance
+        app.authStateListener = null
+        app.authErrorListener = null
     }
 
     private fun onAuthStateChanged(state: String) {
+        hideError()
         when (state) {
             "AuthorizationStateWaitPhoneNumber" -> showPhoneStep()
             "AuthorizationStateWaitCode" -> showCodeStep()
@@ -62,6 +69,15 @@ class LoginActivity : AppCompatActivity() {
                 finish()
             }
         }
+    }
+
+    private fun showError(message: String) {
+        binding.tvLoginError.text = message
+        binding.tvLoginError.visibility = View.VISIBLE
+    }
+
+    private fun hideError() {
+        binding.tvLoginError.visibility = View.GONE
     }
 
     private fun showPhoneStep() {

@@ -6,23 +6,49 @@ import android.util.Log
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.Client.ExceptionHandler
 import org.drinkless.tdlib.Client.LogMessageHandler
-import org.drinkless.tdlib.Client.ResultHandler
 import org.drinkless.tdlib.TdApi
 import java.io.File
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 
 class TelegramForkApplication : Application() {
 
     var currentAuthorizationState: String? = null
         private set
 
+    @Volatile
     var isAuthorized: Boolean = false
         private set
 
+    /** Вызывается из потока TDLib — слушатель сам обязан перейти в UI-поток. */
     var authStateListener: ((String) -> Unit)? = null
+
+    /** Ошибка авторизации (неверный код/пароль и т.п.) — из потока TDLib. */
+    var authErrorListener: ((String) -> Unit)? = null
+
+    /**
+     * Новое или подтверждённое сообщение ([Message.chatId] указывает чат).
+     * Вызывается из потока TDLib — слушатель сам переходит в UI-поток.
+     */
+    var newMessageListener: ((Message) -> Unit)? = null
+
+    /**
+     * Список чатов. При установке слушателя кэш [cachedChats] отдаётся
+     * немедленно, чтобы UI не зависел от порядка загрузки.
+     */
     var chatListListener: ((List<Chat>) -> Unit)? = null
+        set(value) {
+            field = value
+            val cached = cachedChats
+            if (value != null && cached.isNotEmpty()) value(cached)
+        }
 
     private var client: Client? = null
     private var isLoadingChats = false
+    private var chatsDirty = false
+
+    @Volatile
+    private var cachedChats: List<Chat> = emptyList()
 
     override fun onCreate() {
         super.onCreate()
@@ -42,7 +68,13 @@ class TelegramForkApplication : Application() {
             ExceptionHandler { e -> handleException(e) }
         )
 
-        Client.setLogMessageHandler(LOG_VERBOSITY_DEBUG, LogMessageHandler { level: Int, message: String -> })
+        Client.setLogMessageHandler(LOG_VERBOSITY_DEBUG, LogMessageHandler { level: Int, message: String ->
+            when {
+                level >= 3 -> Log.e(TAG, "TDLib: $message")
+                level == 2 -> Log.w(TAG, "TDLib: $message")
+                else -> Log.d(TAG, "TDLib: $message")
+            }
+        })
     }
 
     /**
@@ -58,8 +90,7 @@ class TelegramForkApplication : Application() {
     fun loadMessages(chatId: Long, callback: (List<Message>) -> Unit) {
         val client = client
         if (client == null) {
-            // TODO: TDLib ещё не готов — отдаём заглушку, чтобы экран не был пустым
-            callback(dummyMessages())
+            callback(emptyList())
             return
         }
 
@@ -67,29 +98,26 @@ class TelegramForkApplication : Application() {
         client.send(TdApi.GetChatHistory(chatId, 0L, 0, MESSAGES_LIMIT, false)) { result ->
             if (result is TdApi.Messages) {
                 val messages = result.messages
-                    .mapNotNull { msg ->
-                        // TODO: поддержать медиа, стикеры, голосовые и прочий не-текстовый контент
-                        val text = (msg.content as? TdApi.MessageText)?.text?.text
-                            ?: return@mapNotNull null
-                        Message(
-                            id = msg.id,
-                            text = text,
-                            isOutgoing = msg.isOutgoing,
-                            timestamp = msg.date * 1000L,
-                        )
-                    }
+                    .mapNotNull { toAppMessage(it) }
                     .sortedBy { it.id }
-                // TODO: отдавать пустой список, если в чате действительно нет сообщений
-                callback(messages.ifEmpty { dummyMessages() })
+                callback(messages)
             } else {
-                // TODO: обработать TdApi.Error
-                callback(dummyMessages())
+                Log.w(TAG, "GetChatHistory failed: $result")
+                callback(emptyList())
             }
         }
     }
 
-    fun sendMessage(chatId: Long, text: String) {
-        val client = client ?: return // TODO: сохранить черновик, если TDLib не готов
+    /**
+     * Отправляет текстовое сообщение. [onResult] вызывается из потока TDLib:
+     * true — сервер принял сообщение, false — ошибка (см. logcat).
+     */
+    fun sendMessage(chatId: Long, text: String, onResult: ((Boolean) -> Unit)? = null) {
+        val client = client
+        if (client == null) {
+            onResult?.invoke(false)
+            return
+        }
 
         // Сигнатура в JitPack AAR: InputMessageText(FormattedText, LinkPreviewOptions, boolean)
         val content = TdApi.InputMessageText(TdApi.FormattedText(text, null), null, false)
@@ -108,9 +136,18 @@ class TelegramForkApplication : Application() {
         // InputMessageReplyTo replyTo, MessageSendOptions, ReplyMarkup, InputMessageContent)
         client.send(TdApi.SendMessage(chatId, null, null, options, null, content)) { result ->
             when (result) {
-                is TdApi.Message -> Log.i(TAG, "SendMessage: ok id=${result.id}")
-                is TdApi.Error -> Log.e(TAG, "SendMessage failed: ${result.code} ${result.message}")
-                else -> Log.w(TAG, "SendMessage: unexpected result $result")
+                is TdApi.Message -> {
+                    Log.i(TAG, "SendMessage: ok id=${result.id}")
+                    onResult?.invoke(true)
+                }
+                is TdApi.Error -> {
+                    Log.e(TAG, "SendMessage failed: ${result.code} ${result.message}")
+                    onResult?.invoke(false)
+                }
+                else -> {
+                    Log.w(TAG, "SendMessage: unexpected result $result")
+                    onResult?.invoke(false)
+                }
             }
         }
     }
@@ -165,7 +202,7 @@ class TelegramForkApplication : Application() {
 
         if (!TdConfig.isConfigured()) {
             Log.e(TAG, "Запрос кода отклонён: ${TdConfig.describeState()}")
-            // TODO: показать пользователю, что apiId/apiHash не заданы
+            authErrorListener?.invoke("api_id/api_hash не заданы — откройте настройки API")
             return
         }
 
@@ -175,7 +212,10 @@ class TelegramForkApplication : Application() {
         client.send(function) { result ->
             when (result) {
                 is TdApi.Ok -> Log.i(TAG, "SetAuthenticationPhoneNumber: ok")
-                is TdApi.Error -> Log.e(TAG, "SetAuthenticationPhoneNumber failed: ${result.code} ${result.message}")
+                is TdApi.Error -> {
+                    Log.e(TAG, "SetAuthenticationPhoneNumber failed: ${result.code} ${result.message}")
+                    authErrorListener?.invoke(result.message)
+                }
                 else -> Log.w(TAG, "SetAuthenticationPhoneNumber: unexpected result $result")
             }
         }
@@ -188,7 +228,10 @@ class TelegramForkApplication : Application() {
         client.send(function) { result ->
             when (result) {
                 is TdApi.Ok -> Log.i(TAG, "CheckAuthenticationCode: ok")
-                is TdApi.Error -> Log.e(TAG, "CheckAuthenticationCode failed: ${result.code} ${result.message}")
+                is TdApi.Error -> {
+                    Log.e(TAG, "CheckAuthenticationCode failed: ${result.code} ${result.message}")
+                    authErrorListener?.invoke(result.message)
+                }
                 else -> Log.w(TAG, "CheckAuthenticationCode: unexpected result $result")
             }
         }
@@ -201,7 +244,10 @@ class TelegramForkApplication : Application() {
         client.send(function) { result ->
             when (result) {
                 is TdApi.Ok -> Log.i(TAG, "CheckAuthenticationPassword: ok")
-                is TdApi.Error -> Log.e(TAG, "CheckAuthenticationPassword failed: ${result.code} ${result.message}")
+                is TdApi.Error -> {
+                    Log.e(TAG, "CheckAuthenticationPassword failed: ${result.code} ${result.message}")
+                    authErrorListener?.invoke(result.message)
+                }
                 else -> Log.w(TAG, "CheckAuthenticationPassword: unexpected result $result")
             }
         }
@@ -233,8 +279,37 @@ class TelegramForkApplication : Application() {
             }
             // TdApi.UpdateChats в этой версии TDLib не существует:
             // новые/обновлённые чаты приходят через UpdateNewChat.
-            is TdApi.UpdateNewChat -> loadChats()
+            is TdApi.UpdateNewChat -> requestChatListRefresh()
+
+            // Живые обновления списка чатов без полной перезагрузки.
+            is TdApi.UpdateChatTitle -> updateChatTitle(update.chatId, update.title)
+            is TdApi.UpdateChatLastMessage -> {
+                val text = update.lastMessage?.let { toAppMessage(it)?.text }
+                updateChatPreview(update.chatId, text, update.lastMessage?.date ?: 0)
+            }
+
+            // Новое сообщение (в том числе своё после отправки) — в открытый чат.
+            is TdApi.UpdateNewMessage -> {
+                val message = toAppMessage(update.message) ?: return
+                newMessageListener?.invoke(message)
+                updateChatPreview(message.chatId, message.text, (update.message.date))
+            }
+
+            // Подтверждение отправки: временный id заменяется на постоянный.
+            is TdApi.UpdateMessageSendSucceeded -> {
+                val message = toAppMessage(update.message) ?: return
+                newMessageListener?.invoke(message)
+            }
         }
+    }
+
+    /** Запрашивает перезагрузку списка чатов, коалесцируя всплеск UpdateNewChat. */
+    private fun requestChatListRefresh() {
+        if (isLoadingChats) {
+            chatsDirty = true
+            return
+        }
+        loadChats()
     }
 
     private fun loadChats() {
@@ -246,47 +321,118 @@ class TelegramForkApplication : Application() {
             if (result is TdApi.Chats) {
                 fetchChatDetails(result.chatIds.toList())
             } else {
-                isLoadingChats = false
+                Log.w(TAG, "GetChats failed: $result")
+                finishChatListLoad(emptyList())
             }
         }
     }
 
     private fun fetchChatDetails(chatIds: List<Long>) {
-        val client = client ?: return
-        val chats = mutableListOf<Chat>()
-
-        if (chatIds.isEmpty()) {
-            isLoadingChats = false
+        val client = client
+        if (client == null || chatIds.isEmpty()) {
+            finishChatListLoad(emptyList())
             return
         }
+
+        // Ответы приходят из потоков TDLib, часть GetChat может вернуть Error —
+        // считаем оставшиеся ответы, а не размер результата.
+        val remaining = AtomicInteger(chatIds.size)
+        val fetched = Collections.synchronizedList(mutableListOf<Chat>())
 
         for (chatId in chatIds) {
             client.send(TdApi.GetChat(chatId)) { result ->
                 if (result is TdApi.Chat) {
-                    val lastMessage = result.lastMessage?.let { msg ->
-                        (msg.content as? TdApi.MessageText)?.text?.text
-                    }
-                    chats.add(Chat(id = result.id, title = result.title, lastMessage = lastMessage))
-                    if (chats.size == chatIds.size) {
-                        isLoadingChats = false
-                        chatListListener?.invoke(chats.sortedByDescending { it.id })
-                    }
+                    fetched.add(toAppChat(result))
+                } else {
+                    Log.w(TAG, "GetChat($chatId) failed: $result")
+                }
+                if (remaining.decrementAndGet() == 0) {
+                    finishChatListLoad(fetched.sortedByDescending { it.timestamp })
                 }
             }
         }
     }
 
-    private fun dummyMessages(): List<Message> {
-        val now = System.currentTimeMillis()
-        return listOf(
-            Message(id = -3, text = "Привет! Как дела?", isOutgoing = false, timestamp = now - 120_000),
-            Message(id = -2, text = "Отправил новую сборку, глянь", isOutgoing = true, timestamp = now - 60_000),
-            Message(id = -1, text = "Класс, вечером посмотрю 👍", isOutgoing = false, timestamp = now),
+    private fun finishChatListLoad(chats: List<Chat>) {
+        isLoadingChats = false
+        cachedChats = chats
+        chatListListener?.invoke(chats)
+        if (chatsDirty) {
+            chatsDirty = false
+            requestChatListRefresh()
+        }
+    }
+
+    private fun updateChatTitle(chatId: Long, title: String) {
+        val list = cachedChats
+        val index = list.indexOfFirst { it.id == chatId }
+        if (index < 0) return
+        val updated = list.toMutableList()
+        updated[index] = updated[index].copy(title = title)
+        cachedChats = updated
+        chatListListener?.invoke(updated)
+    }
+
+    /** Обновляет превью последнего сообщения и поднимает чат наверх списка. */
+    private fun updateChatPreview(chatId: Long, preview: String?, dateSeconds: Int) {
+        val list = cachedChats
+        val index = list.indexOfFirst { it.id == chatId }
+        if (index < 0) {
+            // Чата ещё нет в кэше (например, только что создан) — перезагрузим список.
+            requestChatListRefresh()
+            return
+        }
+        val updated = list.toMutableList()
+        val old = updated.removeAt(index)
+        updated.add(
+            0,
+            old.copy(lastMessage = preview ?: old.lastMessage, timestamp = dateSeconds * 1000L)
+        )
+        cachedChats = updated
+        chatListListener?.invoke(updated)
+    }
+
+    private fun toAppChat(chat: TdApi.Chat): Chat {
+        val last = chat.lastMessage
+        return Chat(
+            id = chat.id,
+            title = chat.title,
+            lastMessage = last?.let { toAppMessage(it)?.text },
+            timestamp = (last?.date ?: 0) * 1000L,
         )
     }
 
+    private fun toAppMessage(message: TdApi.Message): Message? {
+        val text = contentToText(message.content) ?: return null
+        return Message(
+            id = message.id,
+            chatId = message.chatId,
+            text = text,
+            isOutgoing = message.isOutgoing,
+            timestamp = message.date * 1000L,
+        )
+    }
+
+    /** Человекочитаемое представление контента: текст целиком, медиа — заглушкой. */
+    private fun contentToText(content: TdApi.MessageContent): String? = when (content) {
+        is TdApi.MessageText -> content.text.text
+        is TdApi.MessagePhoto -> "📷 Фото"
+        is TdApi.MessageVideo -> "🎬 Видео"
+        is TdApi.MessageSticker -> "🖼 Стикер"
+        is TdApi.MessageVoiceNote -> "🎤 Голосовое сообщение"
+        is TdApi.MessageVideoNote -> "📹 Видеокружок"
+        is TdApi.MessageAudio -> "🎵 Аудио"
+        is TdApi.MessageDocument -> "📄 Документ"
+        is TdApi.MessageAnimation -> "GIF"
+        is TdApi.MessageContact -> "👤 Контакт"
+        is TdApi.MessageLocation -> "📍 Геолокация"
+        is TdApi.MessagePoll -> "📊 Опрос"
+        is TdApi.MessageDice -> "🎲"
+        else -> "Сообщение"
+    }
+
     private fun handleException(e: Throwable) {
-        // TODO: логируем / показываем в UI
+        Log.e(TAG, "TDLib exception", e)
     }
 
     companion object {

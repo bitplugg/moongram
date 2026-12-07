@@ -52,7 +52,7 @@ class ApiSettingsActivity : AppCompatActivity() {
 
         // TDLib-клиент уже создан в Application.onCreate и завис в
         // WaitTdlibParameters — переотправляем параметры с новыми кредами.
-        TelegramForkApplication.instance?.retryTdlibParameters()
+        TelegramForkApplication.instance.retryTdlibParameters()
 
         startActivity(Intent(this, LoginActivity::class.java))
         finish()
