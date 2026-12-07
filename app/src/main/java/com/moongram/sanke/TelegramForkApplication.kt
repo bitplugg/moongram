@@ -104,7 +104,9 @@ class TelegramForkApplication : Application() {
             schedulingState = null
         }
 
-        client.send(TdApi.SendMessage(chatId, 0L, 0L, options, null, content)) { result ->
+        // Сигнатура в этом AAR: SendMessage(long chatId, MessageTopic topicId,
+        // InputMessageReplyTo replyTo, MessageSendOptions, ReplyMarkup, InputMessageContent)
+        client.send(TdApi.SendMessage(chatId, null, null, options, null, content)) { result ->
             when (result) {
                 is TdApi.Message -> Log.i(TAG, "SendMessage: ok id=${result.id}")
                 is TdApi.Error -> Log.e(TAG, "SendMessage failed: ${result.code} ${result.message}")
