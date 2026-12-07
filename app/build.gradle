@@ -80,6 +80,20 @@ android {
     }
 }
 
+// JitPack POM com.github.capullo-tech:lib-tdlib-android:main объявляет
+// kotlin-stdlib:2.2.10, а компилятор Kotlin 1.9.22 не читает метаданные 2.2.0
+// ("metadata version is 2.2.0, but the compiler version 1.9.0 can read up to 2.0.0").
+// Сам AAR — это Java-классы org.drinkless.tdlib + libtdjni.so, stdlib ему не нужен,
+// поэтому прижимаем stdlib-артефакты к версии компилятора проекта.
+configurations.all {
+    resolutionStrategy {
+        force 'org.jetbrains.kotlin:kotlin-stdlib:1.9.22'
+        force 'org.jetbrains.kotlin:kotlin-stdlib-common:1.9.22'
+        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.9.22'
+        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.9.22'
+    }
+}
+
 dependencies {
     implementation 'androidx.core:core-ktx:1.12.0'
     implementation 'androidx.appcompat:appcompat:1.6.1'
