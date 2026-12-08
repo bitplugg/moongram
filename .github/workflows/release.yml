@@ -1,0 +1,248 @@
+# Релиз Moongram: сборка подписанного release-APK и публикация GitHub Release
+# с release notes, сгенерированными из git-истории.
+#
+# Триггеры:
+#   - push тега вида `v*` (например v0.1.0) — тег подставляется из github.ref_name;
+#   - ручной запуск (workflow_dispatch) с вводом имени тега.
+#
+# Подпись APK:
+#   - если заданы repository secrets KEYSTORE_BASE64 / KEYSTORE_PASSWORD /
+#     KEY_ALIAS / KEY_PASSWORD — используется keystore из них;
+#   - иначе в job генерируется одноразовый самоподписанный keystore (keytool),
+#     APK всё равно остаётся подписанным и устанавливаемым.
+#
+# Обычные сборки (push в ветку) продолжает выполнять android-build.yml.
+name: Moongram Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Имя тега/версии (например v0.1.0)'
+        required: true
+        type: string
+
+# Требуется для создания тега/релиза через GITHUB_TOKEN.
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Release
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+    steps:
+      # fetch-depth: 0 обязателен: без полной истории не работает
+      # git describe / git log для release notes.
+      - name: Checkout (полная история для release notes)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      # SDK предустановлен на ubuntu-latest (/usr/local/lib/android/sdk).
+      # android-actions/setup-android не используется: он падает на
+      # "Failed to find package 'tools'" — пакета больше нет в cmdline-tools.
+      # Подход повторён из android-build.yml.
+      - name: Install Android SDK components
+        run: |
+          SDKMANAGER=$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | head -1)
+          if [ -z "$SDKMANAGER" ]; then
+            SDKMANAGER=$(command -v sdkmanager || true)
+          fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found" >&2
+            exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" --install \
+            "platforms;android-36" \
+            "platforms;android-34" \
+            "build-tools;34.0.0" \
+            "platform-tools"
+
+      # Определяем тег: из ref при push тега либо из ручного ввода при dispatch.
+      # INPUT_TAG передаётся через env (а не интерполяцией) и валидируется строго,
+      # чтобы в shell-скрипты не попало произвольное выражение.
+      - name: Определить тег и версию
+        id: version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG:-}"
+          else
+            TAG="${GITHUB_REF_NAME:-}"
+          fi
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9A-Za-z][0-9A-Za-z._-]*$'; then
+            echo "::error::Некорректный тег '$TAG' — ожидается формат вида v0.1.0"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+          echo "Тег: $TAG, версия: $VERSION"
+
+      # Готовим keystore: либо из repository secrets, либо одноразовый
+      # самоподписанный. Параметры подписи экспортируются в GITHUB_ENV — их
+      # подхватит app/build.gradle (см. signingConfigs.release).
+      - name: Подготовить keystore для подписи
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KS="$RUNNER_TEMP/moongram.keystore"
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && \
+             [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            echo "Найдены repository secrets — распаковываем keystore"
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r' | base64 -d > "$KS"
+            if ! keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" > /dev/null 2>&1; then
+              echo "::error::Не удалось открыть keystore из KEYSTORE_BASE64 (проверь кодировку и KEYSTORE_PASSWORD)"
+              exit 1
+            fi
+            STORE_PASSWORD="$KEYSTORE_PASSWORD"
+            KEY_PASS="$KEY_PASSWORD"
+            STORE_ALIAS="$KEY_ALIAS"
+          else
+            echo "Секреты не заданы — генерируем одноразовый самоподписанный keystore"
+            STORE_PASSWORD="$(openssl rand -hex 16)"
+            KEY_PASS="$STORE_PASSWORD"
+            STORE_ALIAS="moongram"
+            keytool -genkeypair \
+              -keystore "$KS" \
+              -alias "$STORE_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$STORE_PASSWORD" -keypass "$KEY_PASS" \
+              -dname "CN=Moongram CI, OU=Moongram, O=Moongram, L=CI, ST=CI, C=RU"
+          fi
+          {
+            echo "SIGNING_KEYSTORE_PATH=$KS"
+            echo "SIGNING_KEYSTORE_PASSWORD=$STORE_PASSWORD"
+            echo "SIGNING_KEY_ALIAS=$STORE_ALIAS"
+            echo "SIGNING_KEY_PASSWORD=$KEY_PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Собрать release APK
+        run: ./gradlew assembleRelease --no-daemon --stacktrace
+
+      # Release notes собираются из git-истории: коммиты после предыдущего тега
+      # (или последние 20 коммитов, если тегов ещё не было), сгруппированные по
+      # типу изменения. Позже к ним дописываются заметки от GitHub.
+      - name: Сгенерировать release notes
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          OUT="$GITHUB_WORKSPACE/RELEASE_NOTES.md"
+
+          # Последний тег, достигаемый из HEAD, кроме текущего — на push тега
+          # HEAD уже указывает на него самого.
+          PREV_TAG="$(git describe --tags --abbrev=0 --exclude "$TAG" 2>/dev/null || true)"
+
+          if [ -n "$PREV_TAG" ]; then
+            RANGE_LABEL="коммиты после тега \`$PREV_TAG\`"
+            COMMITS="$(git log --pretty=format:'%s%x09%h%x09%an%x09%ad' --date=short "$PREV_TAG..HEAD")"
+          else
+            RANGE_LABEL="последние 20 коммитов (предыдущего тега в репозитории ещё нет)"
+            COMMITS="$(git log -n 20 --pretty=format:'%s%x09%h%x09%an%x09%ad' --date=short)"
+          fi
+
+          FEATS=""; FIXES=""; TECH=""; OTHER=""; ANY=0
+          while IFS=$'\t' read -r subject hash author date; do
+            [ -z "${subject:-}" ] && continue
+            line="- $subject — \`$hash\` ($author, $date)"
+            case "$subject" in
+              feat*|Feat*|Feature*)            FEATS="${FEATS}${line}"$'\n' ;;
+              fix*|Fix*|bug*|Bug*)              FIXES="${FIXES}${line}"$'\n' ;;
+              chore*|ci*|docs*|build*|refactor*|style*|test*) TECH="${TECH}${line}"$'\n' ;;
+              *)                               OTHER="${OTHER}${line}"$'\n' ;;
+            esac
+          done <<< "$COMMITS"
+
+          {
+            echo "## Что нового в $TAG"
+            echo
+            echo "_${RANGE_LABEL}_"
+            echo
+          } > "$OUT"
+
+          # $1 — заголовок раздела, $2 — список коммитов
+          section() {
+            if [ -n "$2" ]; then
+              {
+                echo "### $1"
+                echo
+                printf '%s' "$2"
+                echo
+              } >> "$OUT"
+              ANY=1
+            fi
+          }
+
+          section "✨ Новые возможности" "$FEATS"
+          section "🐛 Исправления" "$FIXES"
+          section "🔧 Технические работы" "$TECH"
+          section "📋 Прочее" "$OTHER"
+
+          if [ "$ANY" -eq 0 ]; then
+            echo "_Новых коммитов с прошлого релиза не найдено._" >> "$OUT"
+          fi
+
+          echo "Release notes:"
+          cat "$OUT"
+
+      # APK подписывается в CI, поэтому выход называется app-release.apk;
+      # подстрахуемся на случай неподписанной сборки (app-release-unsigned.apk).
+      - name: Переименовать APK
+        id: apk
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          APKS=(app/build/outputs/apk/release/*.apk)
+          if [ ${#APKS[@]} -eq 0 ]; then
+            echo "::error::Release APK не найден в app/build/outputs/apk/release/"
+            exit 1
+          fi
+          DEST="$GITHUB_WORKSPACE/Moongram-$VERSION.apk"
+          cp "${APKS[0]}" "$DEST"
+          echo "path=$DEST" >> "$GITHUB_OUTPUT"
+          echo "APK: $DEST"
+
+      - name: Upload APK (артефакт)
+        uses: actions/upload-artifact@v4
+        with:
+          name: moongram-release-apk
+          path: ${{ steps.apk.outputs.path }}
+          if-no-files-found: error
+
+      # Свой body (см. выше) + автоматические заметки GitHub — action дописывает
+      # generate_release_notes в конец body. Для workflow_dispatch тег создаётся
+      # из текущего коммита, если его ещё нет.
+      - name: Опубликовать GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Moongram ${{ steps.version.outputs.tag }}
+          body_path: RELEASE_NOTES.md
+          generate_release_notes: true
+          files: ${{ steps.apk.outputs.path }}
+          fail_on_unmatched_files: true

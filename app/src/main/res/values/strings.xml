@@ -7,6 +7,8 @@
     <string name="chat_hint_message">Сообщение…</string>
     <string name="chat_send">Отправить</string>
     <string name="chat_back">Назад</string>
+    <string name="chat_info">Информация о чате</string>
+    <string name="chat_attach">Прикрепить файл</string>
     <string name="api_title">Настройка API</string>
     <string name="api_hint">Введите api_id и api_hash с https://my.telegram.org (My Telegram → API development tools)</string>
     <string name="api_id_hint">api_id (только цифры)</string>
@@ -17,6 +19,42 @@
     <string name="login_phone_hint">+7 999 123 45 67</string>
     <string name="login_code_hint">Код из SMS</string>
     <string name="login_password_hint">Двухфакторный пароль</string>
-    <string name="chats_empty">Чатов пока нет. Откройте диалог, чтобы начать общение.</string>
+    <string name="chats_empty">Чатов пока нет. Создайте группу или откройте диалог.</string>
     <string name="msg_send_failed">Не удалось отправить сообщение</string>
+
+    <!-- Медиа -->
+    <string name="media_image">Изображение</string>
+    <string name="media_play">▶</string>
+    <string name="media_close">Закрыть</string>
+    <string name="media_not_available">Файл недоступен</string>
+
+    <!-- Группы / каналы -->
+    <string name="group_create">Создать группу</string>
+    <string name="group_title_hint">Название группы</string>
+    <string name="group_title_empty">Введите название группы</string>
+    <string name="group_pick_members">Выберите участников</string>
+    <string name="btn_next">Далее</string>
+    <string name="btn_add">Добавить</string>
+    <string name="msg_group_created">Группа создана</string>
+    <string name="msg_group_failed">Не удалось создать группу</string>
+
+    <string name="member_add">Добавить участника</string>
+    <string name="member_add_hint">@username или ссылка t.me/…</string>
+    <string name="member_added">Участник добавлен</string>
+
+    <string name="invite_create">Ссылка-приглашение</string>
+    <string name="invite_copied">Ссылка скопирована:\n%1$s</string>
+    <string name="invite_failed">Не удалось создать ссылку</string>
+
+    <string name="info_members">Участники</string>
+    <string name="info_members_loading">Загрузка…</string>
+    <string name="info_members_none">Список участников пуст</string>
+    <string name="info_members_unknown">Число участников недоступно</string>
+    <string name="info_member_count">Участников: %1$d</string>
+
+    <string name="kind_private">Личные сообщения</string>
+    <string name="kind_secret">Секретный чат</string>
+    <string name="kind_group">Группа</string>
+    <string name="kind_supergroup">Супергруппа</string>
+    <string name="kind_channel">Канал</string>
 </resources>

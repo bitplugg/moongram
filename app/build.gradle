@@ -32,6 +32,34 @@ if (!telegramApiId.isInteger()) {
 // экранируем строку для подстановки в buildConfigField "String"
 def telegramApiHashLiteral = telegramApiHash.replace('\\', '\\\\').replace('"', '\\"')
 
+// --- Подпись release-сборки (опционально) ---
+// Параметры берутся из переменных окружения (так задаёт их CI, см.
+// .github/workflows/release.yml), либо из gradle-свойств (-PSIGNING_...):
+//   SIGNING_KEYSTORE_PATH, SIGNING_KEYSTORE_PASSWORD,
+//   SIGNING_KEY_ALIAS, SIGNING_KEY_PASSWORD.
+// Если не заданы — release остаётся неподписанным, сборка НЕ падает,
+// assembleDebug работает как раньше.
+def signingValue = { String key ->
+    def value = System.getenv(key)
+    if (value == null || value.trim().isEmpty()) {
+        value = project.findProperty(key)
+    }
+    return (value != null && !value.trim().isEmpty()) ? value.trim() : null
+}
+
+def signingKeystorePath = signingValue('SIGNING_KEYSTORE_PATH')
+def signingKeystorePassword = signingValue('SIGNING_KEYSTORE_PASSWORD')
+def signingKeyAlias = signingValue('SIGNING_KEY_ALIAS')
+def signingKeyPassword = signingValue('SIGNING_KEY_PASSWORD')
+
+// signingConfig создаём только когда заданы все параметры и файл keystore
+// существует: иначе AGP упал бы при подписи, а без переменных нам нужна
+// обычная неподписанная сборка.
+def signingFile = signingKeystorePath != null ? project.file(signingKeystorePath) : null
+def hasReleaseSigning = signingFile != null && signingFile.isFile() &&
+        signingKeystorePassword != null && signingKeyAlias != null &&
+        signingKeyPassword != null
+
 android {
     namespace 'com.moongram.sanke'
     // AAR TDLib (com.github.capullo-tech:lib-tdlib-android) собран с compileSdk = 36 —
@@ -57,10 +85,28 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    // Подпись release: добавляем конфиг только при полном наборе параметров
+    // (см. переменные hasReleaseSigning / signingFile выше).
+    if (hasReleaseSigning) {
+        signingConfigs {
+            release {
+                storeFile signingFile
+                storePassword signingKeystorePassword
+                keyAlias signingKeyAlias
+                keyPassword signingKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            // Подключаем подпись, только если она доступна — без переменных
+            // release просто останется неподписанным, сборка не падает.
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 
@@ -100,6 +146,9 @@ dependencies {
     implementation 'com.google.android.material:material:1.11.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     implementation 'androidx.recyclerview:recyclerview:1.3.2'
+    // FAB на главном экране (создание группы) — объявляем явно, не полагаясь
+    // на транзитивную зависимость material → coordinatorlayout.
+    implementation 'androidx.coordinatorlayout:coordinatorlayout:1.2.0'
     implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.6.2'
     implementation 'androidx.activity:activity-ktx:1.8.0'
 

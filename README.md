@@ -34,9 +34,16 @@
       переименования, сортировка по последнему сообщению)
 - ✅ Экран переписки: чтение истории, отправка с подтверждением доставки,
       входящие сообщения в реальном времени
-- ✅ Заглушки текста для медиа (📷 фото, 🎬 видео, 🖼 стикеры и т.д.)
-- 🚧 Медиа-контент (просмотр/отправка файлов) — пока не поддерживаются
-- 🚧 Группы, каналы, боты — в планах
+- ✅ **Группы и каналы**: тип диалога в списке, участники с ролями,
+      добавление по `@username`, ссылка-приглашение, создание группы
+      с мультивыбором контактов
+- ✅ **Боты**: пометка бота в списке чатов (🤖)
+- ✅ **Медиа**: отправка фото/видео/аудио/документов из системного пикера,
+      скачивание и показ фото в пузыре, полноэкранный просмотр
+- ✅ **Релизы в CI**: тег `v*` → подписанный APK + release notes
+- 🚧 Заглушки для неподдерживаемых типов (опросы, игры, оплата)
+- 🚧 Голосовые сообщения: получение и показ есть, запись — нет
+- 🚧 Пуши-уведомления (FCM)
 
 ---
 
@@ -46,8 +53,10 @@
 |-------|-----------|
 | **Настройка API** | Ввод `api_id` и `api_hash` с [my.telegram.org](https://my.telegram.org) |
 | **Вход** | Номер телефона → код из SMS → пароль (2FA) |
-| **Чаты** | Список диалогов с последним сообщением |
-| **Переписка** | История сообщений + отправка |
+| **Чаты** | Список диалогов: аватар, тип (👥 группа / 📢 канал / 🤖 бот), последнее сообщение; FAB — создание группы |
+| **Переписка** | История сообщений, отправка, имена авторов в группах, вложения |
+| **Информация о чате** | Тип, число участников, описание, список участников, добавление участника, ссылка-приглашение |
+| **Просмотр фото** | Полноэкранное изображение |
 
 Порядок при первом запуске:
 ```
@@ -75,6 +84,26 @@
 
 Каждый push в `main`/`master` автоматически собирает debug APK —
 артефакт `moongram-debug-apk` можно скачать из вкладки **Actions**.
+
+### 🚀 Релизы
+
+Workflow `release.yml` создаёт GitHub Release автоматически:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+- собирается **подписанный** `Moongram-<версия>.apk`;
+- release notes генерируются из git-истории с прошлого тега
+  (группировка: ✨ возможности / 🐛 исправления / 🔧 техработы / 📋 прочее)
+  и дополняются автозаметками GitHub;
+- релиз публикуется с APK ассетом.
+
+Подпись: если заданы секреты `KEYSTORE_BASE64`, `KEYSTORE_PASSWORD`,
+`KEY_ALIAS`, `KEY_PASSWORD` — используется ваш кейстор, иначе CI генерирует
+одноразовый самоподписанный (APK всё равно устанавливаемый).
+Ручной запуск — **Actions → Release → Run workflow** с именем тега.
 
 > **Требования:** JDK 17, Android SDK (platform 36, build-tools 34.0.0).
 > `compileSdk 36` обязателен: AAR TDLib собран против API 36,
@@ -116,14 +145,18 @@ cp local.properties.example local.properties
 ```
 com.moongram.sanke
 ├── TelegramForkApplication   — создание TDLib Client, авторизация,
-│                               загрузка чатов/сообщений, отправка
+│                               загрузка чатов/сообщений, отправка,
+│                               кэши имён/файлов, группы и медиа
 ├── TdConfig                  — api_id / api_hash (SharedPreferences → BuildConfig)
 ├── ApiSettingsActivity       — ввод API-кредов
-├── LoginActivity             —StateMachine: WaitPhoneNumber → WaitCode → WaitPassword → Ready
-├── MainActivity              — список чатов (RecyclerView)
-├── ChatActivity              — переписка (история + отправка)
-├── Chat / Message            — модели
-└── ChatListAdapter / MessageAdapter — адаптеры RecyclerView
+├── LoginActivity             — StateMachine: WaitPhoneNumber → WaitCode → WaitPassword → Ready
+├── MainActivity              — список чатов + создание группы (FAB)
+├── ChatActivity              — переписка (история, отправка, вложения)
+├── ChatInfoActivity          — участники, описание, инвайт-ссылка
+├── PhotoViewActivity         — полноэкранный просмотр фото
+├── Chat / Message / MediaKind      — модели
+├── Contacts (ContactUser, GroupMember, ChatDetails) — данные групп
+└── ChatListAdapter / MessageAdapter / GroupMemberAdapter — адаптеры RecyclerView
 ```
 
 **Ключевые решения:**
@@ -133,8 +166,13 @@ com.moongram.sanke
   (JitPack): классы `org.drinkless.tdlib.*` + нативный `libtdjni.so`
   из одной сборки — это обязательно, версии классов и `.so` должны совпадать.
 - **Асинхронные обновления** — `Client.ResultHandler` / `authStateListener` /
-  `chatListListener` / `newMessageListener` доставляют состояние в UI
-  через `runOnUiThread`.
+  `chatListListener` / `newMessageListener` / `fileUpdateListener` доставляют
+  состояние в UI через `runOnUiThread`.
+- **Кэши в Application** — имена пользователей, заголовки чатов и пути
+  скачанных файлов живут в `TelegramForkApplication`, поэтому экраны
+  не перезапрашивают одно и то же.
+- **Вложения** — для отображения качается превью (thumbnail), а не сам файл;
+  полный файл скачивается только по запросу.
 - **ViewBinding** вместо `findViewById`.
 
 ---
@@ -144,8 +182,9 @@ com.moongram.sanke
 ```
 moongram/
 ├── .github/workflows/android-build.yml   # CI: сборка debug APK
+├── .github/workflows/release.yml         # CI: релиз по тегу v*
 ├── app/
-│   ├── build.gradle                      # AGP 8.5, API-креды → BuildConfig
+│   ├── build.gradle                      # AGP 8.5, API-креды → BuildConfig, подпись релиза
 │   └── src/main/
 │       ├── java/com/moongram/sanke/      # Kotlin-исходники
 │       ├── res/layout/                   # экраны и пузыри сообщений
@@ -160,13 +199,29 @@ moongram/
 
 ## 🗺 Планы
 
-- [ ] Медиа: фото, видео, документы, стикеры
-- [ ] Группы и каналы
+- [x] Медиа: фото, видео, документы, аудио (отправка + показ)
+- [x] Группы и каналы
+- [x] Ссылки-приглашения и добавление участников
+- [x] Автоматические релизы с release notes
+- [ ] Голосовые сообщения: запись и воспроизведение
 - [ ] Пуши-уведомления (FCM)
 - [ ] Голосовые и видеозвонки
 - [ ] Секретные чаты
 - [ ] Кастомные темы и оформление
+- [ ] Система плагинов
 - [ ] Встроенные AI-функции
+
+---
+
+## 🙏 Благодарности
+
+- **[TDLib](https://core.telegram.org/tdlib)** — движок протокола Telegram,
+  на котором построен клиент.
+- **[exteraGram](https://github.com/exteraSquad/exteraGram)** — форк Telegram
+  от Extera Squad. Большое спасибо команде Extera за вдохновение, практику
+  по работе с Telegram API и идеи, которые помогают развивать Moongram.
+- **[capullo-tech/lib-tdlib-android](https://github.com/capullo-tech/lib-tdlib-android)**
+  — готовая сборка TDLib для Android, подключённая через JitPack.
 
 ---
 

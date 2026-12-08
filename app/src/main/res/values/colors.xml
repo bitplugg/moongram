@@ -2,4 +2,11 @@
     <color name="white">#FFFFFFFF</color>
     <color name="message_in_bubble">#FFE6E6E6</color>
     <color name="message_out_bubble">#FF2AABEE</color>
+
+    <!-- Цвета буквенных аватаров по типу диалога -->
+    <color name="avatar_private">#FF2AABEE</color>
+    <color name="avatar_group">#FF66BB6A</color>
+    <color name="avatar_channel">#FFE17076</color>
+    <color name="avatar_secret">#FF9C27B0</color>
+    <color name="avatar_bot">#FF5B8DEF</color>
 </resources>

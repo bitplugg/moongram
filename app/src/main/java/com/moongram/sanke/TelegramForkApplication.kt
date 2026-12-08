@@ -1,7 +1,11 @@
 package com.moongram.sanke
 
 import android.app.Application
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.util.Log
 import org.drinkless.tdlib.Client
 import org.drinkless.tdlib.Client.ExceptionHandler
@@ -9,6 +13,8 @@ import org.drinkless.tdlib.Client.LogMessageHandler
 import org.drinkless.tdlib.TdApi
 import java.io.File
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 class TelegramForkApplication : Application() {
@@ -43,12 +49,37 @@ class TelegramForkApplication : Application() {
             if (value != null && cached.isNotEmpty()) value(cached)
         }
 
+    /**
+     * Файл докачался: [fileId] → локальный путь. Вызывается из потока TDLib.
+     * Подписывается ChatActivity, чтобы докрутить картинку в уже открытом чате.
+     */
+    var fileUpdateListener: ((Int, String) -> Unit)? = null
+
     private var client: Client? = null
     private var isLoadingChats = false
     private var chatsDirty = false
 
+    /** Фоновая подготовка медиа (копирование в кэш, чтение метаданных). */
+    private val ioExecutor = Executors.newFixedThreadPool(2)
+
     @Volatile
     private var cachedChats: List<Chat> = emptyList()
+
+    /** Кэш имён пользователей: userId → «Имя Фамилия» / «@username». */
+    private val userNames = ConcurrentHashMap<Long, String>()
+
+    /**
+     * id пользователей-ботов, чтобы пометить чат в списке.
+     * Collections.newSetFromMap — вместо ConcurrentHashMap.newKeySet (API 24),
+     * а у нас minSdk 23.
+     */
+    private val botIds: MutableSet<Long> = Collections.newSetFromMap(ConcurrentHashMap())
+
+    /** Кэш заголовков чатов: chatId → title (для MessageSenderChat). */
+    private val chatTitles = ConcurrentHashMap<Long, String>()
+
+    /** Кэш скачанных файлов: fileId → локальный путь. */
+    private val filePaths = ConcurrentHashMap<Int, String>()
 
     override fun onCreate() {
         super.onCreate()
@@ -87,6 +118,10 @@ class TelegramForkApplication : Application() {
 
     fun getClient(): Client? = client
 
+    // ------------------------------------------------------------------
+    // Сообщения
+    // ------------------------------------------------------------------
+
     fun loadMessages(chatId: Long, callback: (List<Message>) -> Unit) {
         val client = client
         if (client == null) {
@@ -121,7 +156,36 @@ class TelegramForkApplication : Application() {
 
         // Сигнатура в JitPack AAR: InputMessageText(FormattedText, LinkPreviewOptions, boolean)
         val content = TdApi.InputMessageText(TdApi.FormattedText(text, null), null, false)
+        client.send(wrapSendMessage(chatId, content), makeResultCallback(onResult))
+    }
 
+    /**
+     * Отправляет файл/фото/видео/аудио по [uri] (content:// из пикера).
+     * Копирует содержимое в кэш (TDLib нужен реальный путь), определяет тип
+     * по MIME и строит соответствующий InputMessageContent.
+     *
+     * [onResult] вызывается из потока TDLib.
+     */
+    fun sendMedia(chatId: Long, uri: Uri, onResult: ((Boolean) -> Unit)? = null) {
+        val client = client
+        if (client == null) {
+            onResult?.invoke(false)
+            return
+        }
+        // Подготовка файла — тяжёлая операция (копирование + метаданные),
+        // поэтому уходим в фоновый поток.
+        ioExecutor.execute {
+            val content = prepareMedia(uri)
+            if (content == null) {
+                onResult?.invoke(false)
+                return@execute
+            }
+            client.send(wrapSendMessage(chatId, content), makeResultCallback(onResult))
+        }
+    }
+
+    /** Общая обёртка SendMessage: сигнатура AAR — (chatId, topic, replyTo, options, markup, content). */
+    private fun wrapSendMessage(chatId: Long, content: TdApi.InputMessageContent): TdApi.SendMessage {
         // В этой сборке MessageSendOptions имеет только no-arg ctor —
         // заполняем поля вручную (5-arg ctor'а здесь нет).
         val options = TdApi.MessageSendOptions().apply {
@@ -131,26 +195,248 @@ class TelegramForkApplication : Application() {
             updateOrderOfInstalledStickerSets = false
             schedulingState = null
         }
+        return TdApi.SendMessage(chatId, null, null, options, null, content)
+    }
 
-        // Сигнатура в этом AAR: SendMessage(long chatId, MessageTopic topicId,
-        // InputMessageReplyTo replyTo, MessageSendOptions, ReplyMarkup, InputMessageContent)
-        client.send(TdApi.SendMessage(chatId, null, null, options, null, content)) { result ->
-            when (result) {
-                is TdApi.Message -> {
-                    Log.i(TAG, "SendMessage: ok id=${result.id}")
-                    onResult?.invoke(true)
-                }
-                is TdApi.Error -> {
-                    Log.e(TAG, "SendMessage failed: ${result.code} ${result.message}")
-                    onResult?.invoke(false)
-                }
-                else -> {
-                    Log.w(TAG, "SendMessage: unexpected result $result")
-                    onResult?.invoke(false)
+    private fun makeResultCallback(onResult: ((Boolean) -> Unit)?): (TdApi.Object) -> Unit = { result ->
+        when (result) {
+            is TdApi.Message -> {
+                Log.i(TAG, "SendMessage: ok id=${result.id}")
+                onResult?.invoke(true)
+            }
+            is TdApi.Error -> {
+                Log.e(TAG, "SendMessage failed: ${result.code} ${result.message}")
+                onResult?.invoke(false)
+            }
+            else -> {
+                Log.w(TAG, "SendMessage: unexpected result $result")
+                onResult?.invoke(false)
+            }
+        }
+    }
+
+    /**
+     * Докачивает файл [fileId], если он ещё не локально. Путь приходит
+     * асинхронно через [fileUpdateListener] (или уже есть в кэше [filePaths]).
+     */
+    fun ensureMediaDownload(fileId: Int) {
+        if (filePaths.containsKey(fileId)) return
+        val client = client ?: return
+        client.send(TdApi.DownloadFile(fileId, DOWNLOAD_PRIORITY, 0, 0, false)) { result ->
+            if (result is TdApi.File) {
+                val path = result.local?.path
+                if (result.local?.isDownloadingCompleted == true && !path.isNullOrEmpty()) {
+                    filePaths[fileId] = path
+                    fileUpdateListener?.invoke(fileId, path)
                 }
             }
         }
     }
+
+    /** Запрашивает имена отправителей сообщений, отсутствующих в кэше. */
+    fun ensureUserNames(messages: List<Message>, onDone: () -> Unit) {
+        val missing = messages
+            .mapNotNull { it.senderUserId }
+            .filter { !userNames.containsKey(it) }
+            .distinct()
+        fetchUserNames(missing, onDone)
+    }
+
+    /** Отображаемое имя пользователя из кэша (или null, если ещё не загружено). */
+    fun userName(userId: Long): String? = userNames[userId]
+
+    // ------------------------------------------------------------------
+    // Группы / каналы / участники
+    // ------------------------------------------------------------------
+
+    /** Полная информация о чате: тип, число участников, список, описание. */
+    fun loadChatDetails(chatId: Long, callback: (ChatDetails?) -> Unit) {
+        val client = client
+        if (client == null) {
+            callback(null)
+            return
+        }
+
+        client.send(TdApi.GetChat(chatId)) { result ->
+            if (result !is TdApi.Chat) {
+                Log.w(TAG, "GetChat($chatId) failed: $result")
+                callback(null)
+                return@send
+            }
+            val chat = toAppChat(result)
+
+            when (val type = result.type) {
+                // Обычная группа: участники лежат целиком в BasicGroupFullInfo.
+                is TdApi.ChatTypeBasicGroup -> {
+                    client.send(TdApi.GetBasicGroupFullInfo(type.basicGroupId)) { full ->
+                        val info = full as? TdApi.BasicGroupFullInfo
+                        client.send(TdApi.GetBasicGroup(type.basicGroupId)) { basic ->
+                            val count = (basic as? TdApi.BasicGroup)?.memberCount
+                                ?: info?.members?.size
+                            val members = info?.members?.map { memberDisplay(it) }.orEmpty()
+                            resolveMemberNames(members) {
+                                callback(ChatDetails(chat, count, members, info?.description))
+                            }
+                        }
+                    }
+                }
+
+                // Супергруппа/канал: общий счётчик + «недавние» участники.
+                is TdApi.ChatTypeSupergroup -> {
+                    client.send(TdApi.GetSupergroupFullInfo(type.supergroupId)) { full ->
+                        val info = full as? TdApi.SupergroupFullInfo
+                        client.send(
+                            TdApi.GetSupergroupMembers(
+                                type.supergroupId,
+                                TdApi.SupergroupMembersFilterRecent(),
+                                0,
+                                MEMBERS_LIMIT,
+                            )
+                        ) { membersResult ->
+                            val members = (membersResult as? TdApi.ChatMembers)?.members
+                                ?.map { memberDisplay(it) }
+                                .orEmpty()
+                            resolveMemberNames(members) {
+                                callback(ChatDetails(chat, info?.memberCount, members, info?.description))
+                            }
+                        }
+                    }
+                }
+
+                else -> callback(ChatDetails(chat, null, emptyList(), null))
+            }
+        }
+    }
+
+    /** Контакты — для экрана «Создать группу». */
+    fun loadContacts(callback: (List<ContactUser>) -> Unit) {
+        val client = client
+        if (client == null) {
+            callback(emptyList())
+            return
+        }
+
+        client.send(TdApi.GetContacts()) { result ->
+            val ids = (result as? TdApi.Users)?.userIds ?: longArrayOf()
+            if (ids.isEmpty()) {
+                callback(emptyList())
+                return@send
+            }
+            val remaining = AtomicInteger(ids.size)
+            val list = Collections.synchronizedList(mutableListOf<ContactUser>())
+            for (id in ids) {
+                client.send(TdApi.GetUser(id)) { user ->
+                    if (user is TdApi.User) {
+                        val name = fullName(user)
+                        userNames[user.id] = name
+                        list.add(ContactUser(user.id, name, user.usernames?.activeUsernames?.firstOrNull()))
+                    }
+                    if (remaining.decrementAndGet() == 0) {
+                        callback(list.sortedBy { it.name.lowercase() })
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Создаёт группу. С участниками — обычная группа (basic group),
+     * без — супергруппа (в TDLib пустой basic group не создаётся).
+     *
+     * [onResult] из потока TDLib: id нового чата или null при ошибке.
+     */
+    fun createGroup(title: String, userIds: LongArray, onResult: (Long?) -> Unit) {
+        val client = client
+        if (client == null) {
+            onResult(null)
+            return
+        }
+
+        if (userIds.isNotEmpty()) {
+            client.send(TdApi.CreateNewBasicGroupChat(userIds, title, 0)) { result ->
+                when (result) {
+                    is TdApi.CreatedBasicGroupChat -> {
+                        requestChatListRefresh()
+                        onResult(result.chatId)
+                    }
+                    is TdApi.Error -> {
+                        Log.e(TAG, "CreateNewBasicGroupChat failed: ${result.code} ${result.message}")
+                        onResult(null)
+                    }
+                    else -> onResult(null)
+                }
+            }
+        } else {
+            // (title, isForum, isChannel=false → супергруппа, description, location, autoDelete, forImport)
+            client.send(TdApi.CreateNewSupergroupChat(title, false, false, "", null, 0, false)) { result ->
+                when (result) {
+                    is TdApi.Chat -> {
+                        requestChatListRefresh()
+                        onResult(result.id)
+                    }
+                    is TdApi.Error -> {
+                        Log.e(TAG, "CreateNewSupergroupChat failed: ${result.code} ${result.message}")
+                        onResult(null)
+                    }
+                    else -> onResult(null)
+                }
+            }
+        }
+    }
+
+    /**
+     * Добавляет участника по @username / ссылке t.me.
+     * [onResult] из потока TDLib: null — успех, иначе текст ошибки для пользователя.
+     */
+    fun addMemberByUsername(chatId: Long, raw: String, onResult: (String?) -> Unit) {
+        val client = client
+        if (client == null) {
+            onResult("TDLib недоступен")
+            return
+        }
+
+        val username = normalizeUsername(raw)
+        if (username.isEmpty()) {
+            onResult("Введите @username или ссылку t.me/…")
+            return
+        }
+
+        client.send(TdApi.SearchPublicChat(username)) { found ->
+            if (found !is TdApi.Chat) {
+                onResult("Не найден: @$username")
+                return@send
+            }
+            val userId = when (val t = found.type) {
+                is TdApi.ChatTypePrivate -> t.userId
+                is TdApi.ChatTypeSecret -> t.userId
+                else -> 0L
+            }
+            if (userId == 0L) {
+                onResult("«$username» — это не пользователь (группа или канал)")
+                return@send
+            }
+
+            client.send(TdApi.AddChatMember(chatId, userId, 0)) { added ->
+                when (added) {
+                    is TdApi.FailedToAddMembers -> {
+                        val failed = added.failedToAddMembers
+                        if (failed.isNullOrEmpty()) {
+                            userNames[userId]?.let { }
+                            onResult(null)
+                        } else {
+                            onResult("Не удалось добавить: " + failed.joinToString { failedReason(it) })
+                        }
+                    }
+                    is TdApi.Error -> onResult(added.message)
+                    else -> onResult(null)
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Инициализация TDLib / авторизация
+    // ------------------------------------------------------------------
 
     /**
      * Отправляет параметры инициализации TDLib: apiId/apiHash из [TdConfig]
@@ -166,7 +452,6 @@ class TelegramForkApplication : Application() {
         if (!TdConfig.isConfigured()) {
             // Логируем, что apiId/apiHash не заданы: без них TDLib не инициализируется.
             Log.e(TAG, "TDLib не инициализирован: ${TdConfig.describeState()}")
-            // TODO: показать пользователю сообщение/экран настройки API-кредов
             return
         }
 
@@ -253,6 +538,10 @@ class TelegramForkApplication : Application() {
         }
     }
 
+    // ------------------------------------------------------------------
+    // Обновления TDLib
+    // ------------------------------------------------------------------
+
     private fun handleUpdate(update: TdApi.Object) {
         when (update) {
             is TdApi.UpdateAuthorizationState -> {
@@ -277,12 +566,16 @@ class TelegramForkApplication : Application() {
 
                 authStateListener?.invoke(currentAuthorizationState ?: "")
             }
+
             // TdApi.UpdateChats в этой версии TDLib не существует:
             // новые/обновлённые чаты приходят через UpdateNewChat.
             is TdApi.UpdateNewChat -> requestChatListRefresh()
 
             // Живые обновления списка чатов без полной перезагрузки.
-            is TdApi.UpdateChatTitle -> updateChatTitle(update.chatId, update.title)
+            is TdApi.UpdateChatTitle -> {
+                chatTitles[update.chatId] = update.title
+                updateChatTitle(update.chatId, update.title)
+            }
             is TdApi.UpdateChatLastMessage -> {
                 val text = update.lastMessage?.let { toAppMessage(it)?.text }
                 updateChatPreview(update.chatId, text, update.lastMessage?.date ?: 0)
@@ -291,16 +584,41 @@ class TelegramForkApplication : Application() {
             // Новое сообщение (в том числе своё после отправки) — в открытый чат.
             is TdApi.UpdateNewMessage -> {
                 val message = toAppMessage(update.message) ?: return
+                requestMedia(message)
                 newMessageListener?.invoke(message)
-                updateChatPreview(message.chatId, message.text, (update.message.date))
+                updateChatPreview(message.chatId, message.text, update.message.date)
             }
 
             // Подтверждение отправки: временный id заменяется на постоянный.
             is TdApi.UpdateMessageSendSucceeded -> {
                 val message = toAppMessage(update.message) ?: return
+                requestMedia(message)
                 newMessageListener?.invoke(message)
             }
+
+            // Имя/статус пользователя обновились — держим кэш имён свежим.
+            is TdApi.UpdateUser -> {
+                val user = update.user
+                userNames[user.id] = fullName(user)
+                if (user.type is TdApi.UserTypeBot) botIds.add(user.id)
+            }
+
+            // Файл докачался (или обновился прогресс) — сообщаем UI.
+            is TdApi.UpdateFile -> {
+                val file = update.file
+                val path = file.local?.path
+                if (file.local?.isDownloadingCompleted == true && !path.isNullOrEmpty()) {
+                    filePaths[file.id] = path
+                    fileUpdateListener?.invoke(file.id, path)
+                }
+            }
         }
+    }
+
+    /** Скачивает вложение сообщения, если оно ещё не локально. */
+    private fun requestMedia(message: Message) {
+        val fileId = message.fileId ?: return
+        if (message.localPath == null) ensureMediaDownload(fileId)
     }
 
     /** Запрашивает перезагрузку списка чатов, коалесцируя всплеск UpdateNewChat. */
@@ -347,10 +665,42 @@ class TelegramForkApplication : Application() {
                     Log.w(TAG, "GetChat($chatId) failed: $result")
                 }
                 if (remaining.decrementAndGet() == 0) {
-                    finishChatListLoad(fetched.sortedByDescending { it.timestamp })
+                    val chats = fetched.sortedByDescending { it.timestamp }
+                    finishChatListLoad(chats)
+                    prefetchBotFlags(chats)
                 }
             }
         }
+    }
+
+    /**
+     * Для личных чатов узнаём, бот ли собеседник, и помечаем чат в списке.
+     * Запрос неблокирующий — список уже отдан UI.
+     */
+    private fun prefetchBotFlags(chats: List<Chat>) {
+        val client = client ?: return
+        for (chat in chats) {
+            if (chat.kind != ChatKind.PRIVATE || chat.isBot || botIds.contains(chat.id)) continue
+            client.send(TdApi.GetUser(chat.id)) { result ->
+                if (result is TdApi.User) {
+                    userNames[result.id] = fullName(result)
+                    if (result.type is TdApi.UserTypeBot) {
+                        botIds.add(result.id)
+                        markChatBot(chat.id)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun markChatBot(chatId: Long) {
+        val list = cachedChats
+        val index = list.indexOfFirst { it.id == chatId }
+        if (index < 0) return
+        val updated = list.toMutableList()
+        updated[index] = updated[index].copy(isBot = true)
+        cachedChats = updated
+        chatListListener?.invoke(updated)
     }
 
     private fun finishChatListLoad(chats: List<Chat>) {
@@ -392,30 +742,125 @@ class TelegramForkApplication : Application() {
         chatListListener?.invoke(updated)
     }
 
+    // ------------------------------------------------------------------
+    // Маппинг TdApi → модели приложения
+    // ------------------------------------------------------------------
+
     private fun toAppChat(chat: TdApi.Chat): Chat {
         val last = chat.lastMessage
+        val kind = when (val type = chat.type) {
+            is TdApi.ChatTypeBasicGroup -> ChatKind.GROUP
+            is TdApi.ChatTypeSupergroup -> if (type.isChannel) ChatKind.CHANNEL else ChatKind.SUPERGROUP
+            is TdApi.ChatTypeSecret -> ChatKind.SECRET
+            else -> ChatKind.PRIVATE
+        }
+        chatTitles[chat.id] = chat.title
         return Chat(
             id = chat.id,
             title = chat.title,
             lastMessage = last?.let { toAppMessage(it)?.text },
             timestamp = (last?.date ?: 0) * 1000L,
+            kind = kind,
+            isBot = kind == ChatKind.PRIVATE && botIds.contains(chat.id),
         )
     }
 
     private fun toAppMessage(message: TdApi.Message): Message? {
-        val text = contentToText(message.content) ?: return null
+        val content = message.content ?: return null
+        val media = extractMedia(content)
+        val senderUser = (message.senderId as? TdApi.MessageSenderUser)?.userId
+        val senderChat = (message.senderId as? TdApi.MessageSenderChat)?.chatId
+        val fileId = media?.fileId
         return Message(
             id = message.id,
             chatId = message.chatId,
-            text = text,
+            text = messageText(content, media),
             isOutgoing = message.isOutgoing,
             timestamp = message.date * 1000L,
+            senderUserId = senderUser,
+            senderChatId = senderChat,
+            senderName = senderUser?.let { userNames[it] } ?: senderChat?.let { chatTitles[it] },
+            mediaKind = media?.kind,
+            fileId = fileId,
+            localPath = fileId?.let { filePaths[it] },
+            fileName = media?.fileName,
         )
+    }
+
+    /** Текст сообщения: текст, потом подпись к медиа, потом человекочитаемая заглушка. */
+    private fun messageText(content: TdApi.MessageContent, media: MediaInfo?): String {
+        if (content is TdApi.MessageText) return content.text?.text.orEmpty()
+
+        val caption = when (content) {
+            is TdApi.MessagePhoto -> content.caption?.text
+            is TdApi.MessageVideo -> content.caption?.text
+            is TdApi.MessageDocument -> content.caption?.text
+            is TdApi.MessageAudio -> content.caption?.text
+            is TdApi.MessageVoiceNote -> content.caption?.text
+            is TdApi.MessageAnimation -> content.caption?.text
+            else -> null
+        }
+        if (!caption.isNullOrBlank()) return caption
+
+        return media?.label ?: contentToText(content) ?: "Сообщение"
+    }
+
+    /** Вложение: что показать и какой файл скачать. */
+    private data class MediaInfo(
+        val kind: MediaKind,
+        val fileId: Int?,
+        val fileName: String?,
+        val label: String,
+    )
+
+    /**
+     * Для фото берём самый крупный размер, для видео/документов/GIF — превью
+     * (thumbnail), чтобы в списке не качать мультимегабайтные файлы.
+     */
+    private fun extractMedia(content: TdApi.MessageContent): MediaInfo? = when (content) {
+        is TdApi.MessagePhoto -> {
+            val file = content.photo?.sizes?.maxByOrNull { it.photo?.size ?: 0L }?.photo
+            MediaInfo(MediaKind.PHOTO, file?.id, null, "📷 Фото")
+        }
+        is TdApi.MessageVideo -> {
+            val video = content.video
+            val name = video?.fileName?.takeIf { it.isNotEmpty() }
+            MediaInfo(MediaKind.VIDEO, video?.thumbnail?.file?.id ?: video?.video?.id, name, "🎬 ${name ?: "Видео"}")
+        }
+        is TdApi.MessageDocument -> {
+            val doc = content.document
+            val name = doc?.fileName?.takeIf { it.isNotEmpty() }
+            MediaInfo(MediaKind.DOCUMENT, doc?.thumbnail?.file?.id, name, "📄 ${name ?: "Документ"}")
+        }
+        is TdApi.MessageAudio -> {
+            val audio = content.audio
+            val title = audio?.title?.takeIf { it.isNotEmpty() } ?: audio?.fileName?.takeIf { it.isNotEmpty() }
+            MediaInfo(MediaKind.AUDIO, audio?.albumCoverThumbnail?.file?.id, audio?.fileName, "🎵 ${title ?: "Аудио"}")
+        }
+        is TdApi.MessageVoiceNote -> MediaInfo(MediaKind.VOICE, null, null, "🎤 Голосовое сообщение")
+        is TdApi.MessageAnimation -> {
+            val animation = content.animation
+            MediaInfo(
+                MediaKind.ANIMATION,
+                animation?.thumbnail?.file?.id ?: animation?.animation?.id,
+                animation?.fileName,
+                "GIF",
+            )
+        }
+        is TdApi.MessageSticker -> {
+            val sticker = content.sticker
+            MediaInfo(MediaKind.STICKER, sticker?.thumbnail?.file?.id ?: sticker?.sticker?.id, null, "🖼 ${sticker?.emoji ?: "Стикер"}")
+        }
+        is TdApi.MessageVideoNote -> {
+            val note = content.videoNote
+            MediaInfo(MediaKind.VIDEO_NOTE, note?.thumbnail?.file?.id ?: note?.video?.id, null, "📹 Видеокружок")
+        }
+        else -> null
     }
 
     /** Человекочитаемое представление контента: текст целиком, медиа — заглушкой. */
     private fun contentToText(content: TdApi.MessageContent): String? = when (content) {
-        is TdApi.MessageText -> content.text.text
+        is TdApi.MessageText -> content.text?.text
         is TdApi.MessagePhoto -> "📷 Фото"
         is TdApi.MessageVideo -> "🎬 Видео"
         is TdApi.MessageSticker -> "🖼 Стикер"
@@ -428,7 +873,176 @@ class TelegramForkApplication : Application() {
         is TdApi.MessageLocation -> "📍 Геолокация"
         is TdApi.MessagePoll -> "📊 Опрос"
         is TdApi.MessageDice -> "🎲"
+        is TdApi.MessageVenue -> "📍 Место"
+        is TdApi.MessageGame -> "🎮 Игра"
+        is TdApi.MessageInvoice -> "🧾 Товар"
         else -> "Сообщение"
+    }
+
+    // ------------------------------------------------------------------
+    // Медиа: подготовка исходящих файлов
+    // ------------------------------------------------------------------
+
+    /** Копирует content:// в кэш — TDLib работает только с реальными путями. */
+    private fun copyToCache(uri: Uri): File? {
+        return try {
+            var name = "send_${System.currentTimeMillis()}"
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (column >= 0) {
+                        cursor.getString(column)?.takeIf { it.isNotEmpty() }?.let { name = it }
+                    }
+                }
+            }
+            // Путь не должен содержать опасных символов.
+            val safeName = name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+            val out = File(cacheDir, safeName)
+            val input = contentResolver.openInputStream(uri) ?: return null
+            input.use { source ->
+                out.outputStream().use { target -> source.copyTo(target) }
+            }
+            out
+        } catch (t: Throwable) {
+            Log.e(TAG, "copyToCache failed", t)
+            null
+        }
+    }
+
+    /** Строит InputMessageContent по MIME-типу исходного uri. */
+    private fun prepareMedia(uri: Uri): TdApi.InputMessageContent? {
+        return try {
+            val mime = contentResolver.getType(uri).orEmpty()
+            val file = copyToCache(uri) ?: return null
+            val path = file.absolutePath
+            val caption = TdApi.FormattedText("", null)
+            val inputFile = TdApi.InputFileLocal(path)
+
+            when {
+                mime.startsWith("image/") -> {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeFile(path, bounds)
+                    val width = if (bounds.outWidth > 0) bounds.outWidth else 1024
+                    val height = if (bounds.outHeight > 0) bounds.outHeight else 1024
+                    TdApi.InputMessagePhoto(inputFile, null, null, IntArray(0), width, height, caption, false, null, false)
+                }
+
+                mime.startsWith("video/") -> {
+                    var durationSec = 0
+                    var width = 0
+                    var height = 0
+                    try {
+                        val retriever = MediaMetadataRetriever()
+                        retriever.setDataSource(path)
+                        durationSec = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION) ?: "0")
+                            .toLongOrNull()?.div(1000)?.toInt() ?: 0
+                        width = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH) ?: "0").toIntOrNull() ?: 0
+                        height = (retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT) ?: "0").toIntOrNull() ?: 0
+                        retriever.release()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "video metadata: $t")
+                    }
+                    TdApi.InputMessageVideo(
+                        inputFile, null, null, 0, IntArray(0), durationSec, width, height, true, caption, false, null, false,
+                    )
+                }
+
+                mime.startsWith("audio/") -> {
+                    val title = file.nameWithoutExtension
+                    TdApi.InputMessageAudio(inputFile, null, 0, title, "", caption)
+                }
+
+                else -> TdApi.InputMessageDocument(inputFile, null, false, caption)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "prepareMedia failed", t)
+            null
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Утилиты
+    // ------------------------------------------------------------------
+
+    /** «Имя Фамилия», иначе @username, иначе «Пользователь N». */
+    private fun fullName(user: TdApi.User): String {
+        val name = listOfNotNull(user.firstName, user.lastName)
+            .joinToString(" ")
+            .trim()
+        if (name.isNotEmpty()) return name
+        val username = user.usernames?.activeUsernames?.firstOrNull()
+        return if (username != null) "@$username" else "Пользователь ${user.id}"
+    }
+
+    /** Запрашивает недостающие имена и вызывает [onDone] из потока TDLib. */
+    private fun fetchUserNames(userIds: List<Long>, onDone: () -> Unit) {
+        val client = client
+        if (client == null || userIds.isEmpty()) {
+            onDone()
+            return
+        }
+        val remaining = AtomicInteger(userIds.size)
+        for (id in userIds) {
+            client.send(TdApi.GetUser(id)) { result ->
+                if (result is TdApi.User) {
+                    userNames[result.id] = fullName(result)
+                    if (result.type is TdApi.UserTypeBot) botIds.add(result.id)
+                }
+                if (remaining.decrementAndGet() == 0) onDone()
+            }
+        }
+    }
+
+    private fun resolveMemberNames(members: List<GroupMember>, onDone: () -> Unit) {
+        val missing = members
+            .filter { it.userId > 0L && !userNames.containsKey(it.userId) }
+            .map { it.userId }
+            .distinct()
+        fetchUserNames(missing, onDone)
+    }
+
+    /** Человекочитаемое имя участника из ChatMember. */
+    private fun memberDisplay(member: TdApi.ChatMember): GroupMember {
+        val role = memberRole(member.status)
+        val sender = member.memberId
+        return when (sender) {
+            is TdApi.MessageSenderUser -> GroupMember(
+                userId = sender.userId,
+                name = userNames[sender.userId] ?: "Загрузка…",
+                role = role,
+            )
+            is TdApi.MessageSenderChat -> GroupMember(
+                userId = 0L,
+                name = chatTitles[sender.chatId] ?: "Анонимный админ",
+                role = role,
+            )
+            else -> GroupMember(userId = 0L, name = "Неизвестный", role = role)
+        }
+    }
+
+    private fun memberRole(status: TdApi.ChatMemberStatus?): String = when (status) {
+        is TdApi.ChatMemberStatusCreator -> "Создатель"
+        is TdApi.ChatMemberStatusAdministrator -> "Администратор"
+        is TdApi.ChatMemberStatusMember -> "Участник"
+        is TdApi.ChatMemberStatusRestricted -> "Ограничен"
+        is TdApi.ChatMemberStatusBanned -> "Заблокирован"
+        is TdApi.ChatMemberStatusLeft -> "Покинул"
+        else -> "Участник"
+    }
+
+    private fun failedReason(member: TdApi.FailedToAddMember): String = when {
+        member.premiumRequiredToSendMessages -> "нужен Premium для отправки сообщений"
+        member.premiumWouldAllowInvite -> "нужен Premium для приглашения"
+        else -> "ошибка доступа"
+    }
+
+    /** Приводит ввод к чистому username: «https://t.me/user» → «user». */
+    private fun normalizeUsername(raw: String): String {
+        var s = raw.trim().lowercase()
+        s = s.replace(Regex("^https?://"), "")
+        s = s.replace(Regex("^(www\\.)?t\\.me/"), "")
+        s = s.substringAfterLast('/')
+        return s.removePrefix("@").trim()
     }
 
     private fun handleException(e: Throwable) {
@@ -438,8 +1052,14 @@ class TelegramForkApplication : Application() {
     companion object {
         private const val TAG = "TelegramForkApp"
         const val LOG_VERBOSITY_DEBUG = 4
-        const val CHATS_LIMIT = 20
+        const val CHATS_LIMIT = 50
         const val MESSAGES_LIMIT = 50
+
+        /** Сколько участников максимум запрашиваем в списке группы. */
+        const val MEMBERS_LIMIT = 200
+
+        /** Приоритет скачивания файлов (1-32, чем выше — тем важнее). */
+        const val DOWNLOAD_PRIORITY = 16
 
         lateinit var instance: TelegramForkApplication
             private set

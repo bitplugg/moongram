@@ -19,6 +19,34 @@
         android:paddingEnd="12dp"
         android:paddingBottom="6dp">
 
+        <FrameLayout
+            android:id="@+id/flMedia"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="4dp"
+            android:visibility="gone">
+
+            <ImageView
+                android:id="@+id/ivMedia"
+                android:layout_width="240dp"
+                android:layout_height="180dp"
+                android:adjustViewBounds="true"
+                android:contentDescription="@string/media_image"
+                android:scaleType="centerCrop" />
+
+            <TextView
+                android:id="@+id/tvMediaBadge"
+                android:layout_width="44dp"
+                android:layout_height="44dp"
+                android:layout_gravity="center"
+                android:background="@drawable/bg_media_badge"
+                android:gravity="center"
+                android:text="@string/media_play"
+                android:textColor="@color/white"
+                android:textSize="18sp"
+                android:visibility="gone" />
+        </FrameLayout>
+
         <TextView
             android:id="@+id/tvMessageText"
             android:layout_width="wrap_content"

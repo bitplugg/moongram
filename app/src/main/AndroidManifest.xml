@@ -31,6 +31,14 @@
         <activity
             android:name=".ChatActivity"
             android:exported="false" />
+
+        <activity
+            android:name=".ChatInfoActivity"
+            android:exported="false" />
+
+        <activity
+            android:name=".PhotoViewActivity"
+            android:exported="false" />
     </application>
 
 </manifest>
