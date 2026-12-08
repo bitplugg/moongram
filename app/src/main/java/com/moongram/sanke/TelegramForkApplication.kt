@@ -88,6 +88,8 @@ class TelegramForkApplication : Application() {
         // иначе SetTdlibParameters уйдёт с пустыми apiId/apiHash.
         TdConfig.init(this)
 
+        createNotificationChannel()
+
         // JitPack AAR (capullo-tech/lib-tdlib-android) не содержит static-блок
         // загрузки в Client.java — грузим вручную. libsslx/libcryptox подтянутся
         // автоматически как DT_NEEDED.
@@ -117,6 +119,23 @@ class TelegramForkApplication : Application() {
     }
 
     fun getClient(): Client? = client
+
+    /**
+     * Канал уведомлений для пушей (FCM). Создаётся на API 26+, ниже —
+     * уведомления работают без канала.
+     */
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(NOTIFICATION_SERVICE) as android.app.NotificationManager
+        val channel = android.app.NotificationChannel(
+            CHANNEL_MESSAGES,
+            getString(R.string.notif_channel_name),
+            android.app.NotificationManager.IMPORTANCE_HIGH,
+        ).apply {
+            description = getString(R.string.notif_channel_desc)
+        }
+        manager.createNotificationChannel(channel)
+    }
 
     // ------------------------------------------------------------------
     // Сообщения
@@ -181,6 +200,67 @@ class TelegramForkApplication : Application() {
                 return@execute
             }
             client.send(wrapSendMessage(chatId, content), makeResultCallback(onResult))
+        }
+    }
+
+    /**
+     * Отправляет голосовое сообщение (уже записанный файл).
+     * [durationSec] — длительность в секундах, [waveform] — 64 байта осциллограммы.
+     *
+     * [onResult] вызывается из потока TDLib.
+     */
+    fun sendVoiceNote(
+        chatId: Long,
+        path: String,
+        durationSec: Int,
+        waveform: ByteArray,
+        onResult: ((Boolean) -> Unit)? = null,
+    ) {
+        val client = client
+        if (client == null) {
+            onResult?.invoke(false)
+            return
+        }
+        // Сигнатура AAR: InputMessageVoiceNote(InputFile, int, byte[], FormattedText, MessageSelfDestructType)
+        val content = TdApi.InputMessageVoiceNote(
+            TdApi.InputFileLocal(path),
+            durationSec,
+            waveform,
+            TdApi.FormattedText("", null),
+            null,
+        )
+        client.send(wrapSendMessage(chatId, content), makeResultCallback(onResult))
+    }
+
+    /**
+     * Регистрирует FCM-токен у TDLib, чтобы приходили пуш-уведомления,
+     * когда приложение не активно. Безавторизованный клиент — no-op.
+     */
+    fun registerPushToken(token: String) {
+        val client = client ?: return
+        if (!isAuthorized) return
+        val deviceToken = TdApi.DeviceTokenFirebaseCloudMessaging()
+        deviceToken.token = token
+        deviceToken.encrypt = false
+        client.send(TdApi.RegisterDevice(deviceToken, LongArray(0))) { result ->
+            when (result) {
+                is TdApi.PushReceiverId -> Log.i(TAG, "RegisterDevice: ok receiver=${result.id}")
+                is TdApi.Error -> Log.w(TAG, "RegisterDevice failed: ${result.code} ${result.message}")
+                else -> Log.w(TAG, "RegisterDevice unexpected: $result")
+            }
+        }
+    }
+
+    /**
+     * Прокидывает сохранённый или свежий FCM-токен в TDLib после входа.
+     * Если Firebase не сконфигурирован (нет google-services.json) — тихо no-op.
+     */
+    private fun registerSavedPushToken() {
+        TdConfig.pushToken(this)?.let { registerPushToken(it) }
+        PushBridge.fetchToken(this) { token ->
+            if (token.isNullOrEmpty()) return@fetchToken
+            TdConfig.savePushToken(this, token)
+            registerPushToken(token)
         }
     }
 
@@ -560,6 +640,7 @@ class TelegramForkApplication : Application() {
                     is TdApi.AuthorizationStateReady -> {
                         isAuthorized = true
                         loadChats()
+                        registerSavedPushToken()
                     }
                     is TdApi.AuthorizationStateClosed -> isAuthorized = false
                 }
@@ -784,12 +865,56 @@ class TelegramForkApplication : Application() {
             fileId = fileId,
             localPath = fileId?.let { filePaths[it] },
             fileName = media?.fileName,
+            voiceDuration = (content as? TdApi.MessageVoiceNote)?.voiceNote?.duration,
+            pollQuestion = (content as? TdApi.MessagePoll)?.poll?.question?.text,
+            pollOptions = extractPollOptions(content),
+            pollClosed = (content as? TdApi.MessagePoll)?.poll?.isClosed == true,
+            pollMultiple = (content as? TdApi.MessagePoll)?.poll?.allowsMultipleAnswers == true,
+            pollTotalVotes = (content as? TdApi.MessagePoll)?.poll?.totalVoterCount ?: 0,
         )
+    }
+
+    /** Варианты опроса с процентами; null — сообщение не является опросом. */
+    private fun extractPollOptions(content: TdApi.MessageContent): List<PollOptionUi>? {
+        val poll = (content as? TdApi.MessagePoll)?.poll ?: return null
+        return poll.options.orEmpty().map { option ->
+            PollOptionUi(
+                id = option.id.orEmpty(),
+                text = option.text?.text.orEmpty(),
+                votes = option.voterCount,
+                percent = option.votePercentage,
+                chosen = option.isChosen,
+            )
+        }
     }
 
     /** Текст сообщения: текст, потом подпись к медиа, потом человекочитаемая заглушка. */
     private fun messageText(content: TdApi.MessageContent, media: MediaInfo?): String {
         if (content is TdApi.MessageText) return content.text?.text.orEmpty()
+
+        // Опрос: вопрос + краткая сводка (голосование в этой сборке TDLib read-only).
+        if (content is TdApi.MessagePoll) {
+            val poll = content.poll ?: return "📊 Опрос"
+            val question = poll.question?.text.orEmpty()
+            val votes = poll.totalVoterCount
+            val suffix = when {
+                poll.isClosed -> " · завершён"
+                votes > 0 -> " · голосов: $votes"
+                else -> ""
+            }
+            return if (question.isEmpty()) "📊 Опрос$suffix" else "$question$suffix"
+        }
+
+        // Игра бота: название + описание.
+        if (content is TdApi.MessageGame) {
+            val game = content.game ?: return "🎮 Игра"
+            val title = game.title.orEmpty()
+            val description = game.description.orEmpty()
+            return listOf("🎮 $title", description)
+                .filter { it.isNotBlank() && it != "🎮" }
+                .joinToString("\n")
+                .ifBlank { "🎮 Игра" }
+        }
 
         val caption = when (content) {
             is TdApi.MessagePhoto -> content.caption?.text
@@ -837,7 +962,10 @@ class TelegramForkApplication : Application() {
             val title = audio?.title?.takeIf { it.isNotEmpty() } ?: audio?.fileName?.takeIf { it.isNotEmpty() }
             MediaInfo(MediaKind.AUDIO, audio?.albumCoverThumbnail?.file?.id, audio?.fileName, "🎵 ${title ?: "Аудио"}")
         }
-        is TdApi.MessageVoiceNote -> MediaInfo(MediaKind.VOICE, null, null, "🎤 Голосовое сообщение")
+        is TdApi.MessageVoiceNote -> {
+            val note = content.voiceNote
+            MediaInfo(MediaKind.VOICE, note?.voice?.id, null, "🎤 Голосовое сообщение")
+        }
         is TdApi.MessageAnimation -> {
             val animation = content.animation
             MediaInfo(
@@ -855,6 +983,13 @@ class TelegramForkApplication : Application() {
             val note = content.videoNote
             MediaInfo(MediaKind.VIDEO_NOTE, note?.thumbnail?.file?.id ?: note?.video?.id, null, "📹 Видеокружок")
         }
+        is TdApi.MessagePoll -> MediaInfo(MediaKind.POLL, null, null, "📊 Опрос")
+        is TdApi.MessageGame -> {
+            // Обложка игры качается как обычное фото (самый крупный размер).
+            val photo = content.game?.photo
+            val file = photo?.sizes?.maxByOrNull { it.photo?.size ?: 0L }?.photo
+            MediaInfo(MediaKind.GAME, file?.id, null, "🎮 ${content.game?.title ?: "Игра"}")
+        }
         else -> null
     }
 
@@ -869,13 +1004,58 @@ class TelegramForkApplication : Application() {
         is TdApi.MessageAudio -> "🎵 Аудио"
         is TdApi.MessageDocument -> "📄 Документ"
         is TdApi.MessageAnimation -> "GIF"
-        is TdApi.MessageContact -> "👤 Контакт"
-        is TdApi.MessageLocation -> "📍 Геолокация"
         is TdApi.MessagePoll -> "📊 Опрос"
         is TdApi.MessageDice -> "🎲"
-        is TdApi.MessageVenue -> "📍 Место"
+        // Контакт: имя + номер телефона.
+        is TdApi.MessageContact -> {
+            val contact = content.contact
+            val name = listOfNotNull(
+                contact?.firstName,
+                contact?.lastName,
+            ).joinToString(" ").ifBlank { null }
+            val phone = contact?.phoneNumber.orEmpty()
+            listOfNotNull(
+                name?.let { "👤 $it" },
+                phone.takeIf { it.isNotEmpty() }?.let { "📱 $it" },
+            ).joinToString("\n").ifBlank { "👤 Контакт" }
+        }
+        // Место: название + адрес (карта пока не отображается).
+        is TdApi.MessageVenue -> {
+            val venue = content.venue
+            val title = venue?.title.orEmpty()
+            val address = venue?.address.orEmpty()
+            listOfNotNull(
+                title.takeIf { it.isNotEmpty() }?.let { "📍 $it" },
+                address.takeIf { it.isNotEmpty() },
+            ).joinToString("\n").ifBlank { "📍 Место" }
+        }
+        // Геолокация: координаты (можно открыть в любом карто-приложении).
+        is TdApi.MessageLocation -> {
+            val location = content.location
+            if (location == null) {
+                "📍 Геолокация"
+            } else {
+                "📍 %.5f, %.5f".format(location.latitude, location.longitude)
+            }
+        }
+        // Покупка/выставление счёта: название товара и сумма.
+        is TdApi.MessageInvoice -> {
+            val invoice = content
+            val title = invoice.productInfo?.title.orEmpty()
+            val amount = invoice.totalAmount
+            val currency = invoice.currency.orEmpty()
+            val sum = if (amount > 0 && currency.isNotEmpty()) {
+                // Сумма приходит в минорных единицах (копейки/центы).
+                "💳 %s %.2f".format(currency, amount / 100.0)
+            } else {
+                null
+            }
+            listOfNotNull(
+                title.takeIf { it.isNotEmpty() }?.let { "🧾 $it" },
+                sum,
+            ).joinToString("\n").ifBlank { "🧾 Товар" }
+        }
         is TdApi.MessageGame -> "🎮 Игра"
-        is TdApi.MessageInvoice -> "🧾 Товар"
         else -> "Сообщение"
     }
 
@@ -1060,6 +1240,9 @@ class TelegramForkApplication : Application() {
 
         /** Приоритет скачивания файлов (1-32, чем выше — тем важнее). */
         const val DOWNLOAD_PRIORITY = 16
+
+        /** Канал уведомлений для пуш-сообщений. */
+        const val CHANNEL_MESSAGES = "messages"
 
         lateinit var instance: TelegramForkApplication
             private set

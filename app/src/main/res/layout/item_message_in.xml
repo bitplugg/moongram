@@ -65,6 +65,46 @@
             android:textColor="#DE000000"
             android:textSize="15sp" />
 
+        <!-- Плеер голосового сообщения -->
+        <LinearLayout
+            android:id="@+id/llVoice"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <TextView
+                android:id="@+id/btnVoicePlay"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@drawable/bg_media_badge"
+                android:contentDescription="@string/voice_play"
+                android:gravity="center"
+                android:text="@string/voice_play"
+                android:textColor="@color/white"
+                android:textSize="16sp" />
+
+            <TextView
+                android:id="@+id/tvVoiceDuration"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="8dp"
+                android:textColor="#99000000"
+                android:textSize="14sp" />
+        </LinearLayout>
+
+        <!-- Варианты опроса -->
+        <LinearLayout
+            android:id="@+id/llPollOptions"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:maxWidth="260dp"
+            android:orientation="vertical"
+            android:visibility="gone" />
+
         <TextView
             android:id="@+id/tvMessageTime"
             android:layout_width="wrap_content"

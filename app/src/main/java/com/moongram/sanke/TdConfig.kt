@@ -22,6 +22,7 @@ object TdConfig {
     private const val PREFS = "moongram_api"
     private const val KEY_API_ID = "api_id"
     private const val KEY_API_HASH = "api_hash"
+    private const val KEY_PUSH_TOKEN = "fcm_token"
 
     /** Заглушка, если api_id нигде не задан. */
     const val STUB_API_ID = 0
@@ -61,6 +62,23 @@ object TdConfig {
 
     /** true, если оба креда заданы и авторизацию через TDLib можно запускать. */
     fun isConfigured(): Boolean = API_ID != STUB_API_ID && API_HASH.isNotEmpty()
+
+    // ------------------------------------------------------------------
+    // FCM-токен (пуш-уведомления)
+    // ------------------------------------------------------------------
+
+    /** Сохраняет FCM-токен, чтобы зарегистрировать его у TDLib после входа. */
+    fun savePushToken(context: Context, token: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_PUSH_TOKEN, token)
+            .apply()
+    }
+
+    /** Сохранённый FCM-токен или null, если его ещё не было. */
+    fun pushToken(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString(KEY_PUSH_TOKEN, null)
+            ?.takeIf { it.isNotEmpty() }
 
     /** Человекочитаемое описание для логов / ошибок в UI. */
     fun describeState(): String =

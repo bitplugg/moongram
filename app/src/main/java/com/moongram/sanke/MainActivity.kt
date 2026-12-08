@@ -1,14 +1,19 @@
 package com.moongram.sanke
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import androidx.recyclerview.widget.LinearLayoutManager
 import com.moongram.sanke.databinding.ActivityMainBinding
 
@@ -17,6 +22,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private val chatListAdapter = ChatListAdapter(emptyList())
 
+    /** Разрешение на показ уведомлений (Android 13+). */
+    private val askNotifications =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { /* no-op */ }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
@@ -24,6 +33,8 @@ class MainActivity : AppCompatActivity() {
         binding.rvChats.layoutManager = LinearLayoutManager(this)
         binding.rvChats.adapter = chatListAdapter
         showEmptyState(true)
+
+        requestNotificationPermission()
 
         chatListAdapter.onChatClick = { chat ->
             val intent = Intent(this, ChatActivity::class.java)
@@ -72,6 +83,21 @@ class MainActivity : AppCompatActivity() {
     private fun showEmptyState(empty: Boolean) {
         binding.tvEmptyChats.visibility = if (empty) View.VISIBLE else View.GONE
         binding.rvChats.visibility = if (empty) View.GONE else View.VISIBLE
+    }
+
+    /**
+     * На Android 13+ показ уведомлений требует явного разрешения —
+     * без него пуши приходят, но не отображаются.
+     */
+    private fun requestNotificationPermission() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 
     // ------------------------------------------------------------------

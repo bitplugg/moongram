@@ -10,7 +10,24 @@ enum class MediaKind {
     ANIMATION,
     STICKER,
     VIDEO_NOTE,
+    /** Опрос: показываем вопрос и варианты, голосование доступно только на сервере. */
+    POLL,
+    /** Игра бота: обложка + название/описание. */
+    GAME,
 }
+
+/**
+ * Вариант опроса для показа в пузыре.
+ * Голосование в этой сборке TDLib недоступно (`SendPollAnswer` отсутствует),
+ * поэтому варианты отображаются как read-only.
+ */
+data class PollOptionUi(
+    val id: String,
+    val text: String,
+    val votes: Int,
+    val percent: Int,
+    val chosen: Boolean,
+)
 
 data class Message(
     val id: Long,
@@ -30,11 +47,27 @@ data class Message(
     val mediaKind: MediaKind? = null,
     /**
      * id файла, который нужно скачать для отображения (фото целиком или
-     * превью видео/документа). null — показываем только текстовую заглушку.
+     * превью видео/документа/голосового). null — показываем только текстовую заглушку.
      */
     val fileId: Int? = null,
     /** Локальный путь скачанного файла (заполняется из кэша [TelegramForkApplication]). */
     val localPath: String? = null,
     /** Оригинальное имя файла (для документов/аудио). */
     val fileName: String? = null,
+
+    // --- голосовое сообщение ---
+    /** Длительность голосового в секундах (для отображения «🎤 0:12»). */
+    val voiceDuration: Int? = null,
+
+    // --- опрос ---
+    /** Вопрос опроса; непустой только когда [mediaKind] == [MediaKind.POLL]. */
+    val pollQuestion: String? = null,
+    /** Варианты опроса с процентами. */
+    val pollOptions: List<PollOptionUi>? = null,
+    /** Опрос закрыт — результаты финальные. */
+    val pollClosed: Boolean = false,
+    /** Можно выбрать несколько вариантов. */
+    val pollMultiple: Boolean = false,
+    /** Число голосов всего. */
+    val pollTotalVotes: Int = 0,
 )

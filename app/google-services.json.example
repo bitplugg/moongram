@@ -1,0 +1,30 @@
+{
+  "_comment": "Шаблон конфигурации Firebase для Moongram. Скопируйте файл в app/google-services.json — сборка автоматически подключит пуш-уведомления (FCM). Сам файл содержит секреты вашего Firebase-проекта и НЕ должен попадать в git (уже добавлен в .gitignore).",
+  "project_info": {
+    "project_number": "000000000000",
+    "project_id": "your-project-id",
+    "storage_bucket": "your-project-id.appspot.com"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:000000000000:android:0000000000000000000000",
+        "android_client_info": {
+          "package_name": "com.moongram.sanke"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

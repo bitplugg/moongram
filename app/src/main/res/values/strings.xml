@@ -28,6 +28,24 @@
     <string name="media_close">Закрыть</string>
     <string name="media_not_available">Файл недоступен</string>
 
+    <!-- Голосовые сообщения -->
+    <string name="voice_play">▶</string>
+    <string name="voice_record">Записать голосовое сообщение</string>
+    <string name="voice_stop">⏹</string>
+    <string name="voice_cancel">Отменить запись</string>
+    <string name="voice_recording_hint">Идёт запись…</string>
+    <string name="voice_failed">Не удалось записать голосовое</string>
+    <string name="voice_too_short">Слишком короткое сообщение</string>
+    <string name="voice_permission_needed">Нужно разрешение на запись звука</string>
+
+    <!-- Опросы -->
+    <string name="poll_percent">%1$d%%</string>
+
+    <!-- Пуш-уведомления -->
+    <string name="notif_channel_name">Сообщения</string>
+    <string name="notif_channel_desc">Уведомления о новых сообщениях</string>
+    <string name="notif_default_title">Moongram</string>
+
     <!-- Группы / каналы -->
     <string name="group_create">Создать группу</string>
     <string name="group_title_hint">Название группы</string>
